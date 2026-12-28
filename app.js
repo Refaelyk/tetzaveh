@@ -51,13 +51,59 @@ function loadStore() {
     parsed = JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {};
   } catch { parsed = {}; }
   if (typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
-  return {
-    settings: { ...DEFAULT_SETTINGS, ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}) },
-    progress: (parsed.progress && typeof parsed.progress === 'object') ? parsed.progress : {},
-    days: (parsed.days && typeof parsed.days === 'object') ? parsed.days : {},
-    stats: (parsed.stats && typeof parsed.stats === 'object') ? parsed.stats : { attempts: 0 },
-  };
+  return cleanStore(parsed);
 }
+
+// (function declarations: loadStore() runs while the module is still loading)
+function isObj(x) { return !!x && typeof x === 'object' && !Array.isArray(x); }
+function num(x, min, max, fallback) {
+  return typeof x === 'number' && Number.isFinite(x) ? Math.min(max, Math.max(min, x)) : fallback;
+}
+
+// Whatever is in storage, only well-formed values get into the app.
+function cleanStore(raw) {
+  const s = isObj(raw.settings) ? raw.settings : {}, d = DEFAULT_SETTINGS;
+  const oneOf = (v, list, fallback) => (list.includes(v) ? v : fallback);
+  const bool = (k) => (typeof s[k] === 'boolean' ? s[k] : d[k]);
+  const settings = {
+    date: /^\d{4}-\d{2}-\d{2}$/.test(s.date) ? s.date : d.date,
+    focus: oneOf(s.focus, Object.keys(SECTION_LABEL), d.focus),
+    tolerance: num(s.tolerance, 0.75, 1.3, d.tolerance),
+    speechCheck: bool('speechCheck'), autoStart: bool('autoStart'),
+    adaptive: bool('adaptive'), showNikud: bool('showNikud'),
+    mode: oneOf(s.mode, ['listen', 'together', 'test'], d.mode),
+    size: oneOf(s.size, SIZE_VALUES, d.size),
+    speed: oneOf(s.speed, [0.75, 1], d.speed),
+  };
+  const progress = {}, days = {};
+  for (const id of Object.keys(SECTION_LABEL)) {
+    const p = isObj(raw.progress) ? raw.progress[id] : null;
+    if (!isObj(p)) continue;
+    progress[id] = { verses: {} };
+    if (Number.isInteger(p.word) && p.word >= 0) progress[id].word = p.word;
+    for (const [ref, v] of Object.entries(isObj(p.verses) ? p.verses : {})) {
+      const m = num(v?.m, 0, 1, null);
+      if (m !== null) progress[id].verses[ref] = { m, updated: num(v.updated, 0, Infinity, 0) };
+    }
+  }
+  for (const [k, v] of Object.entries(isObj(raw.days) ? raw.days : {})) {
+    const sec = num(v?.sec, 0, 86400, null);
+    if (sec !== null) days[k] = { sec };
+  }
+  return { settings, progress, days, stats: { attempts: num(raw.stats?.attempts, 0, 1e9, 0) } };
+}
+
+// Another tab saved: take over its progress, so neither tab overwrites the other.
+function syncFromStorage() {
+  const fresh = loadStore();
+  store.progress = fresh.progress; store.days = fresh.days; store.stats = fresh.stats;
+  if (view === 'practice') return;
+  store.settings = fresh.settings;
+  if (view === 'home') renderHome();
+  if (view === 'progress') renderProgress();
+  if (view === 'settings') renderSettings();
+}
+window.addEventListener('storage', (e) => { if (e.key === LS_KEY || e.key === null) syncFromStorage(); });
 
 function saveStore() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(store)); } catch { /* storage full/unavailable: keep going in-memory */ }
@@ -204,6 +250,7 @@ function weakestChunk(section, size) {
 // ---------- routing ----------
 
 function switchView(name) {
+  const moved = view !== name;
   if (view === 'practice' && name !== 'practice') stopActivity();
   view = name;
   for (const el of document.querySelectorAll('.view')) el.hidden = el.id !== `v-${name}`;
@@ -216,6 +263,8 @@ function switchView(name) {
   if (name === 'progress') renderProgress();
   if (name === 'settings') renderSettings();
   if (name === 'practice') renderPractice();
+  $('tabs').hidden = name === 'practice'; // room for the aliya's name; the back arrow leads home
+  if (moved) $('title').focus({ preventScroll: true });
   window.scrollTo(0, 0);
 }
 
@@ -231,9 +280,10 @@ function openPractice(sectionId) {
 // ---------- home view ----------
 
 function renderCountdown() {
-  const target = new Date(store.settings.date + 'T00:00:00');
+  // whole calendar days, so a clock change can't add or lose one
+  const [y, m, d] = store.settings.date.split('-').map(Number);
   const now = new Date();
-  const diffDays = Math.ceil((target - now) / 86400000);
+  const diffDays = Math.round((Date.UTC(y, m - 1, d) - Date.UTC(now.getFullYear(), now.getMonth(), now.getDate())) / 86400000);
   $('count').textContent = diffDays > 0 ? String(diffDays) : diffDays === 0 ? 'היום' : '—';
 }
 
@@ -411,6 +461,7 @@ function renderText() {
     if (!(joined && nikud)) parts.push(' ');
   }
   el.innerHTML = parts.join('');
+  setWordFocus(el.querySelector('.active-chunk'), false);
   applyLastCheckHighlights();
 }
 
@@ -440,6 +491,29 @@ function clearPlayheadHighlight() {
 })();
 
 // ---------- word tapping ----------
+
+// Keyboard: one tab stop for the whole text, arrows move between words.
+function setWordFocus(node, focus = true) {
+  if (!node) return;
+  for (const old of $('txt').querySelectorAll('.w[tabindex]')) old.removeAttribute('tabindex');
+  node.tabIndex = 0;
+  if (focus) { node.focus({ preventScroll: true }); scrollBoxTo(node); }
+}
+
+$('txt').addEventListener('keydown', (e) => {
+  const el = e.target.closest('.w');
+  if (!el) return;
+  const step = { ArrowLeft: 1, ArrowRight: -1 }[e.key]; // Hebrew runs right to left
+  if (step) {
+    e.preventDefault();
+    setWordFocus($('txt').querySelector(`.w[data-i="${Number(el.dataset.i) + step}"]`));
+  } else if (e.key === 'Enter' || e.key === ' ') {
+    e.preventDefault();
+    const i = el.dataset.i;
+    el.click();
+    setWordFocus($('txt').querySelector(`.w[data-i="${i}"]`));
+  }
+});
 
 $('txt').addEventListener('click', (e) => {
   const el = e.target.closest('.w');
@@ -474,6 +548,7 @@ function playMaqafGroup(section, flat, w) {
     return p.playRange(t0, t1, { rate: store.settings.speed }).then((r) => {
       if (r.status === 'stopped') return;
       clearPlayheadHighlight();
+      setStatus('', '');
       if (r.message) setStatus(r.message, 'warn');
     });
     });
@@ -966,7 +1041,9 @@ function renderProgress() {
     const cellsHtml = s.verses.map((v) => {
       const m = p.verses[v.ref]?.m;
       const cls = m == null ? 'cell-0' : m >= 0.75 ? 'cell-3' : m >= 0.4 ? 'cell-2' : 'cell-1';
-      return `<i class="${cls}" title="${escapeHtml(hebRef(v.ref))}"></i>`;
+      const word = { 'cell-0': 'עוד לא תורגל', 'cell-1': 'צריך תרגול', 'cell-2': 'כמעט', 'cell-3': 'שולט' }[cls];
+      const label = `${escapeHtml(hebRef(v.ref))}: ${word}`;
+      return `<i class="${cls}" role="img" aria-label="${label}" title="${label}">${escapeHtml(heb(v.ref.split(':')[1]))}</i>`;
     }).join('');
     box.innerHTML = `<div class="top"><b>${escapeHtml(SECTION_LABEL[s.id] || s.title)}</b><span>${Math.round(mastery(s.id) * 100)}%</span></div><div class="cells">${cellsHtml}</div>`;
     wrap.appendChild(box);
@@ -974,6 +1051,11 @@ function renderProgress() {
 }
 
 // ---------- settings view ----------
+
+function toleranceWord() {
+  const t = store.settings.tolerance;
+  return t > 1.05 ? '(סלחני)' : t < 0.95 ? '(מחמיר)' : '(רגיל)';
+}
 
 function renderSettings() {
   $('sDate').value = store.settings.date;
@@ -989,7 +1071,7 @@ function renderSettings() {
     }
   }
   $('sTolerance').value = store.settings.tolerance;
-  $('sToleranceVal').textContent = store.settings.tolerance.toFixed(2);
+  $('sToleranceVal').textContent = toleranceWord();
   $('sSpeechCheck').checked = store.settings.speechCheck;
   $('sAutoStart').checked = store.settings.autoStart;
   $('sAdaptive').checked = store.settings.adaptive;
@@ -1000,7 +1082,7 @@ $('sDate').onchange = (e) => { store.settings.date = e.target.value || DEFAULT_S
 $('sFocus').onchange = (e) => { store.settings.focus = e.target.value; saveStore(); };
 $('sTolerance').oninput = (e) => {
   store.settings.tolerance = Number(e.target.value);
-  $('sToleranceVal').textContent = store.settings.tolerance.toFixed(2);
+  $('sToleranceVal').textContent = toleranceWord();
   saveStore();
 };
 $('sSpeechCheck').onchange = (e) => { store.settings.speechCheck = e.target.checked; saveStore(); };

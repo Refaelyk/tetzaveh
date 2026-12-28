@@ -105,6 +105,27 @@ test('a wrong word is not hidden behind its correctly read neighbour', () => {
   assert.deepEqual(r.map((x) => x.status), ['ok', 'wrong', 'ok']);
 });
 
+test('the Name with a prefix is read ladonai', () => {
+  for (const said of ['לאדוני', 'לאדני', 'להשם', 'לה׳']) {
+    const r = matchWords(['ריח', 'ניחוח', 'אשה', 'ליהוה'], ['ריח', 'ניחוח', 'אישה', said]);
+    assert.deepEqual(r.map((x) => x.status), ['ok', 'ok', 'ok', 'ok'], said);
+  }
+  assert.ok(wordSimilarity('ליהוה', 'לאהרן') < 0.6);
+});
+
+test('numbers written as digits by the recogniser', () => {
+  const st = (e, h) => matchWords(e.split(' '), h.split(' ')).map((x) => x.status).join();
+  assert.equal(st('לשני עשר שבט', 'ל-12 שבט'), 'ok,ok,ok');
+  assert.equal(st('שתים עשרה על שמות', '12 על שמות'), 'ok,ok,ok,ok');
+  assert.equal(st('פר אחד בן בקר', 'פר 1 בן בקר'), 'ok,ok,ok,ok');
+  assert.equal(st('שבעת ימים', '7 ימים'), 'ok,ok');
+  assert.equal(st('שבעת ימים', '8 ימים'), 'wrong,ok');
+});
+
+test('a broken tolerance value falls back to the default', () => {
+  assert.equal(scorePercent(matchWords(V27_20, V27_20, { tolerance: 'abc' })), 100);
+});
+
 test('stopping early keeps credit for the words that were read', () => {
   const verse = 'באהל מועד מחוץ לפרכת אשר על העדת יערך אתו אהרן ובניו מערב עד בקר לפני יהוה חקת עולם לדרתם מאת בני ישראל'.split(' ');
   const r = matchWords(verse, ['באוהל', 'מועד', 'מחוץ', 'לפרוכת']);

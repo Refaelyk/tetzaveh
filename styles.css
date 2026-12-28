@@ -15,7 +15,7 @@
 
   --tekhelet:     light-dark(#1b3a6b, #3464ad);
   --tekhelet-ink: #f5ecd8;
-  --gold:         light-dark(#a9790f, #e4b74a);
+  --gold:         light-dark(#b98a1e, #e4b74a);
   --gold-ink:     #241a0e;
   --argaman:      light-dark(#7a1f3d, #d1587c);
 
@@ -23,7 +23,7 @@
   --okbg:  light-dark(#e3f1e6, #16301f);
   --bad:   light-dark(#9c2037, #ff8292);
   --badbg: light-dark(#f8e3e7, #3a1620);
-  --mid:   light-dark(#9c7a16, #e3c257);
+  --mid:   light-dark(#7d600c, #e3c257);
   --midbg: light-dark(#f7eecb, #362c10);
 
   --hl: light-dark(#f6dfa0, #4a3c17);
@@ -298,8 +298,8 @@ h2 { font-size: 19px; margin: 24px 0 10px; }
 .secprog .top { display: flex; justify-content: space-between; gap: 8px; }
 .secprog .top b { font-family: var(--head); font-weight: 400; font-size: 16px; }
 .cells { display: flex; flex-wrap: wrap; gap: 3px; margin-top: 8px; }
-.cells i { width: 24px; height: 20px; border-radius: 4px; font-style: normal; }
-.cell-0 { background: var(--line); }
+.cells i { width: 27px; height: 24px; border-radius: 4px; font: 700 11px/1 var(--ui); display: grid; place-items: center; color: light-dark(#fff, #0e1420); }
+.cells .cell-0 { background: transparent; border: 1px solid var(--mute); color: var(--mute); }
 .cell-1 { background: var(--bad); }
 .cell-2 { background: var(--mid); }
 .cell-3 { background: var(--ok); }
@@ -343,3 +343,12 @@ h2 { font-size: 19px; margin: 24px 0 10px; }
 #tabs .iconbtn { font-size: 22px; }
 .sw input { flex: none; width: 24px; height: 24px; }
 @media (max-width: 380px) { .topbar h1 { font-size: 17px; } #tabs button { padding-inline: 8px; } }
+a { color: light-dark(#1b3a6b, #8db4f0); }
+.credit a { color: inherit; }
+
+/* An element marked hidden is never shown, whatever its display value. */
+[hidden] { display: none !important; }
+#tabs button { min-height: 44px; }
+#title:focus { outline: none; }
+/* above the practice buttons, not on top of them */
+.toast { bottom: calc(92px + env(safe-area-inset-bottom)); }

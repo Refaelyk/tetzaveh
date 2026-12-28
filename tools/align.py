@@ -122,6 +122,25 @@ def word_cost(text_word, cap_token):
     return c
 
 
+def match_cost(text_word, cap_token):
+    """A barely similar pair is still useful (the captions garble words at the
+    right moment) but must not outbid properly heard neighbours."""
+    c = word_cost(text_word, cap_token)
+    return c if c <= 0.5 else 0.8 + 0.3 * c
+
+
+def merge_cost(part1, part2, whole, parts_are_captions):
+    """Cost of reading two words as one. Only allowed when the pair fits
+    better than either word alone; otherwise a word the captions missed would
+    steal the time of its correctly heard neighbour."""
+    def cost(part):
+        return word_cost(whole, part) if parts_are_captions else word_cost(part, whole)
+    joined = cost(part1 + part2)
+    if joined >= min(cost(part1), cost(part2)):
+        return float('inf')
+    return joined + MERGE_PENALTY
+
+
 def _prefixed_divine_match(a, b):
     prefix_a = a[:-len(DIVINE_NAME)]
     if not (0 < len(prefix_a) <= 2 and all(ch in PREFIX_LETTERS for ch in prefix_a)):
@@ -216,7 +235,7 @@ def align(flat_words, tokens):
                 cap_tok, _ = tokens[j - 1]
                 pv = row_prev.get(j - 1)
                 if pv is not None:
-                    c = pv[0] + word_cost(text_word, cap_tok)
+                    c = pv[0] + match_cost(text_word, cap_tok)
                     if c < best_cost:
                         best_cost, best_bp = c, 'M'
                 pv = row_prev.get(j)
@@ -232,7 +251,7 @@ def align(flat_words, tokens):
                 if text_word2 is not None:
                     pv = row_prev2.get(j - 1)
                     if pv is not None:
-                        c = pv[0] + word_cost(text_word2, cap_tok) + MERGE_PENALTY
+                        c = pv[0] + merge_cost(flat_words[i - 2]['d'], text_word, cap_tok, False)
                         if c < best_cost:
                             best_cost, best_bp = c, 'MT2'
                 if j >= 2:
@@ -240,7 +259,7 @@ def align(flat_words, tokens):
                     if pv is not None:
                         cap_tok1, _ = tokens[j - 2]
                         cap_tok2, _ = tokens[j - 1]
-                        c = pv[0] + word_cost(text_word, cap_tok1 + cap_tok2) + MERGE_PENALTY
+                        c = pv[0] + merge_cost(cap_tok1, cap_tok2, text_word, True)
                         if c < best_cost:
                             best_cost, best_bp = c, 'MC2'
             if best_bp is not None:
@@ -262,6 +281,12 @@ def align(flat_words, tokens):
             anchor_time[i - 1] = cap_t
             anchor_cost[i - 1] = word_cost(flat_words[i - 1]['d'], cap_tok)
             i, j = i - 1, j - 1
+            # The captions sometimes write one drawn-out word as two pieces.
+            # An unused token just before, resembling this word, is its start.
+            if j > 0 and rows[i][j][1] == 'IC':
+                piece, piece_t = tokens[j - 1]
+                if word_cost(flat_words[i]['d'], piece) <= 0.6:
+                    anchor_time[i] = piece_t
         elif bp == 'IT':
             i = i - 1
         elif bp == 'IC':
@@ -288,6 +313,36 @@ def align(flat_words, tokens):
 # ---------------------------------------------------------------------------
 # Time assignment: interpolation, section correction, monotonic cleanup
 # ---------------------------------------------------------------------------
+
+# Places where the captions garble or repeat words, set by reading the caption
+# times around them: (verse, word, seconds).
+REVIEWED_ANCHORS = [
+    ('28:43', 'בגשתם', 620.95),   # "וגישתם" covers both "או" and "בגשתם"
+    ('28:43', 'אל', 621.52),
+    ('29:14', 'ואת', 776.00),   # the token before is the end of המזבחה
+    ('29:17', 'ורחצת', 807.96),  # after the captions' repeated "תנתח נתחו"
+    ('29:17', 'קרבו', 809.32),
+    ('29:17', 'וכרעיו', 810.80),
+    ('29:29', 'בהם', 1013.84),  # written "והם"
+]
+
+
+def apply_reviewed_anchors(data, anchor_time):
+    base = {}
+    n = 0
+    for section in data['sections']:
+        for verse in section['verses']:
+            base[verse['ref']] = (n, [w['d'] for w in verse['w']])
+            n += len(verse['w'])
+    for ref, word, seconds in REVIEWED_ANCHORS:
+        start, words = base[ref]
+        # the occurrence whose current time is closest
+        spots = [start + k for k, w in enumerate(words) if w == word]
+        if not spots:
+            raise SystemExit(f'reviewed anchor not found: {ref} {word}')
+        best = min(spots, key=lambda i: abs((anchor_time[i] or seconds) - seconds))
+        anchor_time[best] = seconds
+
 
 def interpolate_starts(flat_words, anchor_time):
     """Fill in start times for unmatched words by distributing the interval
@@ -489,6 +544,7 @@ def main():
 
     tokens = extract_tokens(cap)
     anchor_time, anchor_cost = align(flat, tokens)
+    apply_reviewed_anchors(data, anchor_time)
     cap_dur = caption_track_duration(cap)
 
     stats = build_output(data, flat, anchor_time, anchor_cost, cap_dur)

@@ -35,7 +35,26 @@ const MATRES = new Set(['ו', 'י']);
 
 const HOLY_NAME = 'יהוה';
 // Spoken substitutes for the Tetragrammaton that must count as correct.
-const DIVINE_VARIANTS = new Set(['אדוני', 'אדוניי', 'דוני', 'השם', 'ה׳', "ה'"]);
+const DIVINE_VARIANTS = new Set(['אדוני', 'אדוניי', 'אדני', 'דוני', 'השם', 'ה׳', 'יהוה']);
+// The Name with a prefix, e.g. ליהוה read "לאדוני". \u05F3 is a geresh.
+const PREFIXES = 'ולבכמשה';
+function isDivineReading(e, h) {
+  if (e === HOLY_NAME) return DIVINE_VARIANTS.has(h);
+  if (e.length !== 5 || !e.endsWith(HOLY_NAME) || !PREFIXES.includes(e[0])) return false;
+  return h[0] === e[0] && DIVINE_VARIANTS.has(h.slice(1));
+}
+
+// Speech recognition often writes a spoken number as digits ("12", "ל-12").
+const NUMBER_WORDS = new Map(Object.entries({
+  1: 'אחד אחת', 2: 'שני שתי שנים שתים שניים שתיים', 3: 'שלש שלשה שלשת', 4: 'ארבע ארבעה ארבעת',
+  5: 'חמש חמשה', 6: 'שש ששה ששת', 7: 'שבע שבעה שבעת', 8: 'שמנה', 9: 'תשעה', 10: 'עשר עשרה',
+  12: 'שניעשר שניםעשר שתיםעשרה שתיעשרה',
+}).flatMap(([n, forms]) => forms.split(' ').map((f) => [foldWord(f), n])));
+function numberValue(folded) {
+  return NUMBER_WORDS.get(folded) ??
+    (PREFIXES.includes(folded[0]) ? NUMBER_WORDS.get(folded.slice(1)) : undefined);
+}
+const digitsIn = (raw) => /^[\u05D0-\u05EA]?[-־]?(\d+)$/.exec(String(raw || '').trim())?.[1];
 
 function foldLetter(ch) {
   return SOFIT[ch] || ch;
@@ -100,11 +119,13 @@ function rawDistance(a, b) {
 export function wordSimilarity(expectedRaw, heardRaw) {
   const e = normalizeWord(expectedRaw);
   const h = normalizeWord(heardRaw);
+  const digits = digitsIn(heardRaw);
+  if (digits) return numberValue(foldWord(e)) === digits ? 1 : 0;
   if (!e && !h) return 1;
   if (!e || !h) return 0;
   if (e === h) return 1;
   // Tetragrammaton spoken as a substitute word: treat as a perfect match.
-  if (foldWord(e) === HOLY_NAME && DIVINE_VARIANTS.has(h)) return 1;
+  if (isDivineReading(e, h)) return 1;
   const dist = rawDistance(e, h);
   const maxLen = Math.max(e.length, h.length) || 1;
   return Math.max(0, 1 - dist / maxLen);
@@ -142,6 +163,7 @@ function lengthsPlausible(lenA, lenB) {
   return ratio >= 0.65 && ratio <= 1.5;
 }
 const lenNorm = w => normalizeWord(w).length || 1;
+const isNumberPair = (a, b, h) => !!digitsIn(h) && numberValue(foldWord(normalizeWord(a + b))) === digitsIn(h);
 
 /**
  * Align the expected verse text against what speech recognition heard, and
@@ -156,7 +178,7 @@ const lenNorm = w => normalizeWord(w).length || 1;
  *   expected word, same order and length as `expected`.
  */
 export function matchWords(expected, heard, opts = {}) {
-  const tolerance = opts.tolerance || 1;
+  const tolerance = Number(opts.tolerance) > 0 ? Number(opts.tolerance) : 1;
   const okThreshold = Math.min(0.95, (opts.threshold ?? 0.6) / tolerance);
   expected = expected || [];
   heard = heard || [];
@@ -186,7 +208,7 @@ export function matchWords(expected, heard, opts = {}) {
       if (i >= 2 && j >= 1) {
         // two expected words merged into one heard token
         const sumLen = lenNorm(expected[i - 2]) + lenNorm(expected[i - 1]);
-        if (lengthsPlausible(sumLen, lenNorm(heard[j - 1]))) {
+        if (lengthsPlausible(sumLen, lenNorm(heard[j - 1])) || isNumberPair(expected[i - 2], expected[i - 1], heard[j - 1])) {
           const sim = mergeSimilarity(expected[i - 2], expected[i - 1], heard[j - 1]);
           const c = dp[i - 2][j - 1] + 2 * (1 - sim) + MERGE_PENALTY;
           if (sim >= 0 && c < best) { best = c; bestMove = 'merge2to1'; }
