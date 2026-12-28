@@ -63,3 +63,11 @@ test('too unlike the reader: no verdict', () => {
   const words = ALL.map(() => ({ score: 0.1, stretch: 1, len: 60 }));
   assert.equal(judge({ words }, 1).match, false);
 });
+
+test('the clearer the reading, the more a low score counts', () => {
+  const words = (scores) => ({ words: scores.map((score) => ({ score, stretch: 1, len: 60, unread: false })) });
+  const clear = judge(words([0.74, 0.68, 0.73, 0.57, 0.65, 0.2, 0.63, 0.73, 0.71]), 1);
+  assert.deepEqual(clear.words.map((w, i) => (w === 'ok' ? -1 : i)).filter((i) => i >= 0), [5]);
+  const unclear = judge(words([0.3, 0.28, 0.33, 0.25, 0.35, 0.2, 0.31, 0.29, 0.3]), 1);
+  assert.ok(unclear.words.every((w) => w === 'ok'));
+});

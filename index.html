@@ -129,9 +129,9 @@
     </div>
 
     <div class="row" id="speedRow">
-      <span class="note">מהירות:</span>
-      <button type="button" class="chip speed" data-speed="0.75">0.75×</button>
-      <button type="button" class="chip speed" data-speed="1" aria-pressed="true">1×</button>
+      <label class="note" for="speed">מהירות: <b id="speedVal">1×</b></label>
+      <span class="speedscale"><span aria-hidden="true">0.5</span><input type="range" id="speed" min="0.5" max="2" step="0.05" value="1"><span aria-hidden="true">2</span></span>
+      <button type="button" class="chip" id="bSpeedReset" hidden>חזרה ל-1×</button>
     </div>
   </section>
 

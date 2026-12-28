@@ -10,6 +10,7 @@
 //       status: 'done' | 'stopped' | 'paused' | 'error' | 'offline'
 //       Never rejects — callers branch on `status` instead of try/catch,
 //       because "the user paused the YouTube player" is not a bug.
+//   setRate(rate): void                 — change the speed, also while playing
 //   stop(): void                        — pause and cancel any pending range
 
 const IFRAME_API_SRC = 'https://www.youtube.com/iframe_api';
@@ -106,8 +107,16 @@ export function createPlayer(container, videoId) {
     });
   })();
 
+  // YouTube plays at quarter steps only
+  let rate = 1;
+  function setRate(wanted) {
+    rate = Math.min(2, Math.max(0.5, Math.round(wanted * 4) / 4));
+    try { player?.setPlaybackRate(rate); } catch { /* not ready: set when it plays */ }
+  }
+
   function playRange(t0, t1, opts = {}) {
-    const { rate = 1, onTime } = opts;
+    const { onTime } = opts;
+    rate = opts.rate ?? 1;
     // settle whatever the previous call was waiting on before superseding it
     if (pendingResolve) { const r = pendingResolve; pendingResolve = null; cleanup(); r({ status: 'stopped' }); }
     if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
@@ -123,7 +132,7 @@ export function createPlayer(container, videoId) {
         if (!navigator.onLine) { finish(mySession, { status: 'offline', message: 'אין חיבור לאינטרנט כרגע.' }); return; }
 
         try {
-          player.setPlaybackRate(rate === 0.75 ? 0.75 : 1);
+          setRate(rate);
           player.seekTo(t0, true);
           player.playVideo();
         } catch {
@@ -203,5 +212,5 @@ export function createPlayer(container, videoId) {
     if (pendingResolve) { const r = pendingResolve; pendingResolve = null; cleanup(); r({ status: 'stopped' }); }
   }
 
-  return { ready: ready.then(() => {}, () => { throw new Error('player-not-ready'); }), playRange, stop };
+  return { ready: ready.then(() => {}, () => { throw new Error('player-not-ready'); }), playRange, setRate, stop };
 }

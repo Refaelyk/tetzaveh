@@ -276,14 +276,16 @@ export function analyse(ref, me, words) {
   };
 }
 
-// share: marked when below this part of his own usual score in this reading
-// cap:   and never when above this score
+// A word is marked when it scores below some part of his own usual score in this
+// reading. The clearer the whole reading is, the more a low score means.
+// far:   that part, when his voice is hard to match with the reader's (usual 0.3)
+// near:  that part, when it matches well (usual 0.7)
 // short: a word squeezed to less than this part of its usual length was skipped
 // like:  usual score below which no verdict is given at all
 const RULES = [
-  { at: 0.75, share: 0.6, cap: 0.25, short: 0.35, like: 0.22 },
-  { at: 1, share: 0.25, cap: 0.1, short: 0.25, like: 0.2 },
-  { at: 1.3, share: 0.1, cap: 0.05, short: 0.2, like: 0.18 },
+  { at: 0.75, far: 0.6, near: 0.72, short: 0.35, like: 0.22 },
+  { at: 1, far: 0.42, near: 0.62, short: 0.3, like: 0.2 },
+  { at: 1.3, far: 0.2, near: 0.45, short: 0.23, like: 0.18 },
 ];
 const SHORT_WORD = 35; // frames; too little sound to call it wrong
 
@@ -297,9 +299,11 @@ export function judge(analysis, tolerance) {
   const rule = ruleFor(tolerance);
   const sorted = analysis.words.filter((w) => !w.unread).map((w) => w.score ?? -1).sort((x, y) => x - y);
   const usual = sorted[sorted.length >> 1] ?? -1;
+  const clear = Math.min(1, Math.max(0, (usual - 0.3) / 0.4));
+  const share = rule.far + (rule.near - rule.far) * clear;
   const words = analysis.words.map((w) => {
     if (w.score === null || (w.stretch < rule.short && w.score < usual * 0.7)) return 'missing';
-    return w.len >= SHORT_WORD && w.score < Math.min(rule.cap, rule.share * usual) ? 'wrong' : 'ok';
+    return w.len >= SHORT_WORD && w.score < share * usual ? 'wrong' : 'ok';
   });
   return { match: usual >= rule.like, usual, words };
 }

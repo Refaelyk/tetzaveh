@@ -79,7 +79,7 @@ function cleanStore(raw) {
     adaptive: bool('adaptive'), showNikud: bool('showNikud'),
     mode: oneOf(s.mode, ['listen', 'together', 'test'], d.mode),
     size: oneOf(s.size, SIZE_VALUES, d.size),
-    speed: oneOf(s.speed, [0.75, 1], d.speed),
+    speed: num(s.speed, 0.5, 2, d.speed),
   };
   const progress = {}, days = {};
   for (const id of Object.keys(SECTION_LABEL)) {
@@ -365,7 +365,7 @@ function renderPractice() {
   // reflect settings into the mode/size/speed/toggle controls
   setPressed('#modesRow [data-mode]', 'mode', store.settings.mode);
   setPressed('#sizeRow [data-size]', 'size', store.settings.size);
-  setPressed('#speedRow [data-speed]', 'speed', String(store.settings.speed));
+  showSpeed();
   $('bModeStam').setAttribute('aria-pressed', String(!store.settings.showNikud));
   $('bModeNikud').setAttribute('aria-pressed', String(!!store.settings.showNikud));
 
@@ -747,9 +747,25 @@ for (const b of document.querySelectorAll('#modesRow [data-mode]')) {
 for (const b of document.querySelectorAll('#sizeRow [data-size]')) {
   b.onclick = () => setSize(b.dataset.size);
 }
-for (const b of document.querySelectorAll('#speedRow [data-speed]')) {
-  b.onclick = () => { store.settings.speed = Number(b.dataset.speed); saveStore(); setPressed('#speedRow [data-speed]', 'speed', String(store.settings.speed)); };
+
+function showSpeed() {
+  const s = store.settings.speed;
+  $('speed').step = recordingUrl ? 0.05 : 0.25; // YouTube only knows quarters
+  $('speed').value = s;
+  const shown = Number($('speed').value);
+  const label = `${shown}×`;
+  $('speed').setAttribute('aria-valuetext', label);
+  $('speedVal').textContent = label;
+  $('bSpeedReset').hidden = shown === 1;
 }
+function setSpeed(value) {
+  store.settings.speed = num(value, 0.5, 2, 1);
+  saveStore();
+  showSpeed();
+  player?.setRate(store.settings.speed); // also while it is playing
+}
+$('speed').oninput = (e) => setSpeed(Number(e.target.value));
+$('bSpeedReset').onclick = () => setSpeed(1);
 
 // ---------- checking: speech recognition, with recording fallback ----------
 

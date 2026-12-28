@@ -89,5 +89,7 @@ export function createFilePlayer(url) {
     });
   }
 
-  return { ready, playRange, stop: () => finish({ status: 'stopped' }), duration: () => audio.duration };
+  const setRate = (rate) => { audio.playbackRate = rate; };
+
+  return { ready, playRange, setRate, stop: () => finish({ status: 'stopped' }), duration: () => audio.duration };
 }

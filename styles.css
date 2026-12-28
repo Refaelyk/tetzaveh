@@ -368,3 +368,7 @@ a { color: light-dark(#1b3a6b, #8db4f0); }
 .wordpanel { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; }
 .wordpanel b { font-family: var(--nikud); font-size: 24px; font-weight: 400; margin-inline-end: 4px; }
 #sCopyLog { height: auto; padding-block: 10px; }
+
+.speedscale { display: flex; align-items: center; gap: 8px; flex: 1 1 200px; color: var(--mute); font-size: 13px; }
+.speedscale input { flex: 1; min-width: 0; height: 44px; margin: 0; padding: 0; accent-color: var(--tekhelet); }
+#speedVal { display: inline-block; min-width: 3em; color: var(--ink); }
