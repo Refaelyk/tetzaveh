@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1b3a6b">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<title>לקריאת פרשת תצווה</title>
+<meta name="description" content="תרגול עצמי לקריאה בתורה בפרשת תצווה — שמיעה, חזרה ובדיקה, לקראת בר המצווה.">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon.svg">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<header class="topbar">
+  <button class="iconbtn back" id="back" hidden aria-label="חזרה">→</button>
+  <h1 id="title">פרשת תצווה</h1>
+  <nav class="tabs" id="tabs" aria-label="ניווט ראשי">
+    <button type="button" data-view="home" aria-current="true">לימוד</button>
+    <button type="button" data-view="progress">התקדמות</button>
+    <button type="button" class="iconbtn" data-view="settings" aria-label="הגדרות">⚙</button>
+  </nav>
+</header>
+
+<main id="main">
+
+  <!-- ===== HOME ===== -->
+  <section class="view" id="v-home">
+    <div class="hero">
+      <p class="hero-label">ימים לקריאה</p>
+      <p class="count" id="count">…</p>
+      <div class="focus-card" id="focusCard">
+        <div class="focus-text">
+          <b id="focusName">טוען…</b>
+          <span class="sub" id="focusSub"></span>
+        </div>
+        <button type="button" class="btn gold" id="bGoFocus">לתרגול</button>
+      </div>
+    </div>
+
+    <h2>שמונה העליות</h2>
+    <div class="list" id="aliyotList" role="list"></div>
+
+    <p class="note" id="dataNote" hidden></p>
+  </section>
+
+  <!-- ===== PRACTICE ===== -->
+  <section class="view" id="v-practice" hidden>
+
+    <div class="player-wrap" id="playerWrap" hidden>
+      <div id="ytHolder"></div>
+      <p class="credit">הקורא: ניסים שקד, <a id="creditLink" href="https://www.youtube.com/watch?v=_w-FdSi5l6Q" target="_blank" rel="noopener">YouTube</a></p>
+    </div>
+
+    <div class="texttoggle" role="group" aria-label="סוג התצוגה">
+      <button type="button" class="chip" id="bModeStam" aria-pressed="true">ספר תורה</button>
+      <button type="button" class="chip" id="bModeNikud" aria-pressed="false">ניקוד וטעמים</button>
+    </div>
+
+    <div class="scrollbox" id="scrollBox">
+      <div class="txt" id="txt" lang="he"></div>
+    </div>
+
+    <div class="chunkbar">
+      <button type="button" class="iconbtn" id="bPrevChunk" aria-label="קטע קודם">‹</button>
+      <span id="chunkInfo" class="chunkinfo"></span>
+      <button type="button" class="iconbtn" id="bNextChunk" aria-label="קטע הבא">›</button>
+    </div>
+
+    <p class="status" id="playerStatus" role="status" aria-live="polite"></p>
+
+    <div class="controls">
+      <button type="button" class="btn" id="bListen">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg>
+        שמע
+      </button>
+      <button type="button" class="btn primary" id="bCheck">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 14a3 3 0 0 0 3-3V5a3 3 0 1 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1A7 7 0 0 0 19 11z"/></svg>
+        עכשיו אני
+      </button>
+      <button type="button" class="btn" id="bRecordMe">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="7"/></svg>
+        הקלט אותי
+      </button>
+    </div>
+
+    <p class="checknote">הבדיקה האוטומטית בודקת מילים בלבד — לא את הניגון.</p>
+
+    <div class="result" id="result" hidden>
+      <p class="resultline"><b id="resultPct"></b> <span id="resultMsg"></span></p>
+      <audio id="meAudio" controls hidden></audio>
+    </div>
+
+    <div class="rate" id="rateRow" hidden>
+      <span class="note">איך זה הלך?</span>
+      <button type="button" class="chip" data-rate="good">ידעתי</button>
+      <button type="button" class="chip" data-rate="mid">כמעט</button>
+      <button type="button" class="chip" data-rate="low">צריך עוד</button>
+    </div>
+
+    <div class="row">
+      <button type="button" class="chip" id="bWeakest">לקטע החלש ביותר</button>
+    </div>
+
+    <div class="row" id="modesRow">
+      <span class="note">אופן התרגול:</span>
+      <button type="button" class="chip" data-mode="listen" aria-pressed="true">שומע וחוזר</button>
+      <button type="button" class="chip" data-mode="together" aria-pressed="false">קוראים יחד</button>
+      <button type="button" class="chip" data-mode="test" aria-pressed="false">מבחן</button>
+    </div>
+
+    <div class="row" id="sizeRow">
+      <span class="note">פסוקים בקטע:</span>
+      <button type="button" class="chip size" data-size="1">1</button>
+      <button type="button" class="chip size" data-size="2">2</button>
+      <button type="button" class="chip size" data-size="3">3</button>
+      <button type="button" class="chip size" data-size="4">4</button>
+      <button type="button" class="chip size" data-size="all">כל העלייה</button>
+    </div>
+
+    <div class="row" id="speedRow">
+      <span class="note">מהירות:</span>
+      <button type="button" class="chip speed" data-speed="0.75">0.75×</button>
+      <button type="button" class="chip speed" data-speed="1" aria-pressed="true">1×</button>
+    </div>
+  </section>
+
+  <!-- ===== PROGRESS ===== -->
+  <section class="view" id="v-progress" hidden>
+    <div class="stats" id="stats"></div>
+    <h2>תרגול ב-14 הימים האחרונים</h2>
+    <div class="days" id="days"></div>
+    <div class="daylabels" id="dayLabels"></div>
+    <h2>שליטה לפי פסוק</h2>
+    <p class="note">ירוק: שולט. צהוב: כמעט. אדום: צריך תרגול. אפור: עוד לא תורגל.</p>
+    <div id="sectionProgress"></div>
+  </section>
+
+  <!-- ===== SETTINGS ===== -->
+  <section class="view" id="v-settings" hidden>
+    <div class="set">
+      <label>תאריך הקריאה
+        <input type="date" id="sDate">
+      </label>
+      <label>העלייה שבמוקד
+        <select id="sFocus"></select>
+      </label>
+      <label>רגישות הבדיקה האוטומטית <span class="hint" id="sToleranceVal"></span>
+        <input type="range" id="sTolerance" min="0.75" max="1.3" step="0.05">
+        <span class="hint">ימינה: סלחני יותר. שמאלה: מחמיר יותר.</span>
+      </label>
+      <label class="sw"><input type="checkbox" id="sSpeechCheck"> בדיקה אוטומטית של מילים (באמצעות זיהוי דיבור של הדפדפן)</label>
+      <label class="sw"><input type="checkbox" id="sAutoStart"> אחרי השמיעה, המיקרופון נפתח לבד לבדיקה</label>
+      <label class="sw"><input type="checkbox" id="sAdaptive"> אורך הקטע מתאים את עצמו להצלחה (עד 4 פסוקים)</label>
+      <label class="sw"><input type="checkbox" id="sShowNikud"> להציג כברירת מחדל עם ניקוד וטעמים</label>
+      <button type="button" class="chip" id="sReset">איפוס ההתקדמות של העלייה שבמוקד</button>
+      <div class="privacy">
+        <h3>פרטיות</h3>
+        <p>ההתקדמות נשמרת רק במכשיר הזה. ההקלטות של הקול שלו לעולם לא נשלחות או נשמרות על ידי האתר — הן קיימות רק בזיכרון הדפדפן לצורך האזנה חוזרת, ונעלמות כשעוברים הלאה.</p>
+        <p>הבדיקה האוטומטית פועלת דרך שירות זיהוי הדיבור של הדפדפן (כגון Google או Apple), שעשוי לשלוח את ההקלטה לשרת שלו לצורך הזיהוי. אפשר לכבות את הבדיקה האוטומטית למעלה ולהעריך את עצמו בלבד.</p>
+        <p>נגן השמע הוא נגן YouTube הרגיל, בכפוף לתנאי השימוש ולמדיניות הפרטיות של YouTube.</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script type="module" src="app.js"></script>
+</body>
+</html>

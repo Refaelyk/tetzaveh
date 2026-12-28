@@ -1,0 +1,15 @@
+{
+  "name": "פרשת תצווה — תרגול קריאה",
+  "short_name": "תצווה",
+  "description": "תרגול עצמי לקריאה בתורה בפרשת תצווה, לקראת בר המצווה.",
+  "start_url": ".",
+  "scope": ".",
+  "display": "standalone",
+  "dir": "rtl",
+  "lang": "he",
+  "background_color": "#f3e9d2",
+  "theme_color": "#1b3a6b",
+  "icons": [
+    { "src": "icons/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+  ]
+}

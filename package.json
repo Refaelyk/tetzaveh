@@ -1,0 +1,9 @@
+{
+  "name": "tetzaveh-practice",
+  "private": true,
+  "type": "module",
+  "description": "Static site, no build step. This file exists only so Node treats .js files as ES modules for `node --test`.",
+  "scripts": {
+    "test": "node --test tests/"
+  }
+}

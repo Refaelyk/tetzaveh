@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <rect width="512" height="512" rx="96" fill="#1b3a6b"/>
+  <!-- ner tamid: a simple oil lamp with a flame, in gold -->
+  <path d="M 150 330 Q 150 270 256 270 Q 362 270 362 330 Q 362 388 256 388 Q 150 388 150 330 Z" fill="#e4b74a"/>
+  <rect x="236" y="384" width="40" height="26" rx="6" fill="#e4b74a"/>
+  <rect x="206" y="404" width="100" height="18" rx="8" fill="#e4b74a"/>
+  <path d="M 256 150 C 224 190 224 230 252 252 C 236 232 240 212 256 196 C 272 212 276 236 258 258 C 290 236 292 190 256 150 Z" fill="#7a1f3d"/>
+  <path d="M 256 168 C 236 196 238 220 256 234 C 246 220 248 206 256 198 C 264 206 268 222 256 234 C 276 220 276 196 256 168 Z" fill="#e4b74a"/>
+</svg>

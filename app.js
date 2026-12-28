@@ -1,0 +1,1055 @@
+// app.js — פרשת תצווה: תרגול קריאה לבר מצווה.
+// Static, dependency-free. Talks to player.js (YouTube) and match.js (speech
+// comparison) through their small exported interfaces.
+import { createPlayer } from './player.js';
+import { matchWords, scorePercent, matchMessage, WORDS_ONLY_NOTICE } from './match.js';
+
+const $ = (id) => document.getElementById(id);
+
+const LS_KEY = 'tetzaveh.v1';
+const SECTION_LABEL = {
+  rishon: 'עלייה ראשונה', sheni: 'עלייה שנייה', shlishi: 'עלייה שלישית', revii: 'עלייה רביעית',
+  hamishi: 'עלייה חמישית', shishi: 'עלייה שישית', shvii: 'עלייה שביעית', maftir: 'מפטיר',
+};
+const SIZE_VALUES = ['1', '2', '3', '4', 'all'];
+const DEFAULT_SETTINGS = {
+  date: '2027-02-20',
+  focus: 'rishon',
+  tolerance: 1,
+  speechCheck: true,
+  autoStart: true,
+  adaptive: true,
+  showNikud: false,
+  mode: 'listen',
+  size: '1',
+  speed: 1,
+};
+
+let DATA = null;           // parsed data.json (or null until/if it loads)
+let store = loadStore();   // { settings, progress, days, stats }
+let view = 'home';
+let player = null;         // lazily created YouTube player wrapper
+let recognition = null;    // active SpeechRecognition instance, if any
+let mediaRecorder = null;  // active MediaRecorder, if any
+let micStream = null;
+
+const cur = {              // transient practice-view state (not persisted)
+  sectionId: null,
+  chunkIndex: 0,
+  lastCheck: null,         // {w0, results:[{status}], ...} for the chunk just checked
+  recordedBlobUrl: null,
+  attemptKind: null,       // 'speech' | 'record' | null — what the pending rating is for
+  busy: false,             // true while listening/checking/recording (disables conflicting actions)
+  attemptedKeys: new Set(),// chunk keys attempted this session — gates "listen" first in test mode
+};
+
+// ---------- storage ----------
+
+function loadStore() {
+  let parsed = {};
+  try {
+    parsed = JSON.parse(localStorage.getItem(LS_KEY) || '{}') || {};
+  } catch { parsed = {}; }
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) parsed = {};
+  return {
+    settings: { ...DEFAULT_SETTINGS, ...(parsed.settings && typeof parsed.settings === 'object' ? parsed.settings : {}) },
+    progress: (parsed.progress && typeof parsed.progress === 'object') ? parsed.progress : {},
+    days: (parsed.days && typeof parsed.days === 'object') ? parsed.days : {},
+    stats: (parsed.stats && typeof parsed.stats === 'object') ? parsed.stats : { attempts: 0 },
+  };
+}
+
+function saveStore() {
+  try { localStorage.setItem(LS_KEY, JSON.stringify(store)); } catch { /* storage full/unavailable: keep going in-memory */ }
+}
+
+function sectionProgress(id) {
+  if (!store.progress[id] || typeof store.progress[id] !== 'object') {
+    store.progress[id] = { verses: {} };
+  }
+  if (!store.progress[id].verses || typeof store.progress[id].verses !== 'object') {
+    store.progress[id].verses = {};
+  }
+  return store.progress[id];
+}
+
+// ---------- small helpers ----------
+
+function todayKey() {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function addPracticeSeconds(sec) {
+  if (!sec || sec <= 0) return;
+  const k = todayKey();
+  if (!store.days[k] || typeof store.days[k] !== 'object') store.days[k] = { sec: 0 };
+  store.days[k].sec = (store.days[k].sec || 0) + sec;
+  saveStore();
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+function toast(msg, ms = 2800) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.hidden = false;
+  clearTimeout(toast._h);
+  toast._h = setTimeout(() => { t.hidden = true; }, ms);
+}
+
+// Hebrew numerals for verse references, e.g. heb(28)+" "+heb(5) -> "כח ה".
+function heb(n) {
+  n = Number(n);
+  if (!n || n < 1) return '';
+  const HUNDREDS = ['', 'ק', 'ר', 'ש', 'ת'];
+  const TENS = ['', 'י', 'כ', 'ל', 'מ', 'נ', 'ס', 'ע', 'פ', 'צ'];
+  const ONES = ['', 'א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ז', 'ח', 'ט'];
+  let rest = n;
+  let out = '';
+  while (rest >= 400) { out += 'ת'; rest -= 400; }
+  out += HUNDREDS[Math.floor(rest / 100)];
+  rest %= 100;
+  if (rest === 15) { out += 'טו'; rest = 0; }
+  else if (rest === 16) { out += 'טז'; rest = 0; }
+  else {
+    out += TENS[Math.floor(rest / 10)];
+    rest %= 10;
+    out += ONES[rest];
+  }
+  if (out.length > 1) return out.slice(0, -1) + '״' + out.slice(-1);
+  return out + '׳';
+}
+
+function hebRef(ref) {
+  const [c, v] = String(ref).split(':');
+  return v ? `${heb(c)} ${heb(v)}` : heb(c);
+}
+
+function sectionById(id) {
+  return DATA && DATA.sections.find((s) => s.id === id);
+}
+
+// Flat word list for a section: [{d,n,u,t,c, vi, wi, verseRef, verseBrk}]
+function flatWords(section) {
+  if (section._flat) return section._flat;
+  const flat = [];
+  section.verses.forEach((v, vi) => {
+    v.w.forEach((w, wi) => {
+      flat.push({ ...w, vi, wi, verseRef: v.ref, verseBrk: v.brk });
+    });
+  });
+  section._flat = flat;
+  // verse -> [start,end) in flat index space
+  let idx = 0;
+  section._verseRanges = section.verses.map((v) => {
+    const a = idx; idx += v.w.length; return [a, idx];
+  });
+  return flat;
+}
+
+// Chunk list for a section at a given size ('1'..'4' verses, or 'all').
+// Returns { list: [{v0,v1,w0,w1}], wordChunk: Int32Array mapping flat word idx -> chunk idx }
+function chunksFor(section, size) {
+  flatWords(section);
+  section._chunkCache ||= {};
+  if (section._chunkCache[size]) return section._chunkCache[size];
+  const nVerses = section.verses.length;
+  const list = [];
+  if (size === 'all') {
+    list.push({ v0: 0, v1: nVerses });
+  } else {
+    const n = Math.max(1, Math.min(4, parseInt(size, 10) || 1));
+    for (let v0 = 0; v0 < nVerses; v0 += n) {
+      list.push({ v0, v1: Math.min(nVerses, v0 + n) });
+    }
+  }
+  const [firstStart] = section._verseRanges[0];
+  const lastEnd = section._verseRanges[nVerses - 1][1];
+  for (const c of list) {
+    c.w0 = section._verseRanges[c.v0][0];
+    c.w1 = section._verseRanges[c.v1 - 1][1];
+  }
+  const wordChunk = new Array(lastEnd - firstStart);
+  list.forEach((c, ci) => { for (let i = c.w0; i < c.w1; i++) wordChunk[i] = ci; });
+  const result = { list, wordChunk };
+  section._chunkCache[size] = result;
+  return result;
+}
+
+function mastery(sectionId) {
+  const s = sectionById(sectionId);
+  if (!s) return 0;
+  const p = sectionProgress(sectionId);
+  const vals = s.verses.map((v) => p.verses[v.ref]?.m || 0);
+  if (!vals.length) return 0;
+  return vals.reduce((a, b) => a + b, 0) / vals.length;
+}
+
+function weakestChunk(section, size) {
+  const { list } = chunksFor(section, size);
+  const p = sectionProgress(section.id);
+  let best = 0, bestM = Infinity;
+  list.forEach((c, i) => {
+    let sum = 0;
+    for (let vi = c.v0; vi < c.v1; vi++) sum += p.verses[section.verses[vi].ref]?.m || 0;
+    const avg = sum / (c.v1 - c.v0);
+    if (avg < bestM) { bestM = avg; best = i; }
+  });
+  return best;
+}
+
+// ---------- routing ----------
+
+function switchView(name) {
+  if (view === 'practice' && name !== 'practice') stopActivity();
+  view = name;
+  for (const el of document.querySelectorAll('.view')) el.hidden = el.id !== `v-${name}`;
+  for (const b of document.querySelectorAll('#tabs [data-view]')) {
+    b.setAttribute('aria-current', String(b.dataset.view === name));
+  }
+  $('back').hidden = name !== 'practice';
+  if (name !== 'practice') $('title').textContent = 'פרשת תצווה';
+  if (name === 'home') renderHome();
+  if (name === 'progress') renderProgress();
+  if (name === 'settings') renderSettings();
+  if (name === 'practice') renderPractice();
+  window.scrollTo(0, 0);
+}
+
+function openPractice(sectionId) {
+  if (!sectionById(sectionId)) return;
+  cur.sectionId = sectionId;
+  cur.chunkIndex = chunkIndexAt(sectionProgress(sectionId).word);
+  cur.lastCheck = null;
+  cur.attemptedKeys = new Set();
+  switchView('practice');
+}
+
+// ---------- home view ----------
+
+function renderCountdown() {
+  const target = new Date(store.settings.date + 'T00:00:00');
+  const now = new Date();
+  const diffDays = Math.ceil((target - now) / 86400000);
+  $('count').textContent = diffDays > 0 ? String(diffDays) : diffDays === 0 ? 'היום' : '—';
+}
+
+function renderHome() {
+  renderCountdown();
+  if (!DATA) {
+    $('focusName').textContent = 'טוען נתונים…';
+    $('focusSub').textContent = '';
+    $('aliyotList').innerHTML = '';
+    $('dataNote').hidden = false;
+    $('dataNote').textContent = 'לא נמצא כרגע קובץ הנתונים של הפרשה (data.json). אפשר לנסות שוב מאוחר יותר.';
+    $('bGoFocus').disabled = true;
+    return;
+  }
+  $('dataNote').hidden = true;
+  const focusId = store.settings.focus && sectionById(store.settings.focus) ? store.settings.focus : DATA.sections[0].id;
+  const focusSection = sectionById(focusId);
+  $('focusName').textContent = SECTION_LABEL[focusId] || focusSection.title;
+  $('focusSub').textContent = `${focusSection.verses.length} פסוקים · שליטה ${Math.round(mastery(focusId) * 100)}%`;
+  $('bGoFocus').disabled = false;
+  $('bGoFocus').onclick = () => openPractice(focusId);
+
+  const list = $('aliyotList');
+  list.innerHTML = '';
+  for (const s of DATA.sections) {
+    const m = Math.round(mastery(s.id) * 100);
+    const card = document.createElement('button');
+    card.type = 'button';
+    card.className = 'card';
+    card.setAttribute('role', 'listitem');
+    card.innerHTML = `
+      <span class="nm">${escapeHtml(SECTION_LABEL[s.id] || s.title)}${s.id === focusId ? '<span class="focustag">במוקד</span>' : ''}</span>
+      <span class="sub">${s.verses.length} פסוקים</span>
+      <span class="meter"><b>${m}%</b><span class="bar"><i style="width:${m}%"></i></span></span>`;
+    card.onclick = () => openPractice(s.id);
+    list.appendChild(card);
+  }
+}
+
+// ---------- practice view: text rendering ----------
+
+function currentSection() { return sectionById(cur.sectionId); }
+function chunkKey() { return `${cur.sectionId}:${store.settings.size}:${cur.chunkIndex}`; }
+
+function chunkIndexAt(word) {
+  const { wordChunk } = chunksFor(currentSection(), store.settings.size);
+  return wordChunk[Number.isInteger(word) ? word : 0] ?? 0;
+}
+
+// Every move to another chunk goes through here, so that nothing keeps
+// playing or listening for the chunk we just left.
+function goToChunk(index) {
+  stopActivity();
+  cur.chunkIndex = Math.max(0, index);
+  cur.lastCheck = null;
+  const c = chunksFor(currentSection(), store.settings.size).list[cur.chunkIndex];
+  if (c) { sectionProgress(cur.sectionId).word = c.w0; saveStore(); }
+  renderPractice();
+}
+
+function setSize(size) {
+  const w0 = chunksFor(currentSection(), store.settings.size).list[cur.chunkIndex].w0;
+  store.settings.size = size;
+  goToChunk(chunkIndexAt(w0));
+}
+
+function renderPractice() {
+  teardownResultUI();
+  const section = currentSection();
+  if (!section) { switchView('home'); return; }
+  $('title').textContent = SECTION_LABEL[section.id] || section.title;
+
+  // reflect settings into the mode/size/speed/toggle controls
+  setPressed('#modesRow [data-mode]', 'mode', store.settings.mode);
+  setPressed('#sizeRow [data-size]', 'size', store.settings.size);
+  setPressed('#speedRow [data-speed]', 'speed', String(store.settings.speed));
+  $('bModeStam').setAttribute('aria-pressed', String(!store.settings.showNikud));
+  $('bModeNikud').setAttribute('aria-pressed', String(!!store.settings.showNikud));
+
+  const { list } = chunksFor(section, store.settings.size);
+  cur.chunkIndex = Math.min(cur.chunkIndex, list.length - 1);
+  renderText();
+  renderChunkInfo();
+  updateListenAvailability(true);
+  // Reading along with the reader can't be checked automatically (the
+  // microphone hears both voices), so that mode ends in self-rating.
+  $('bCheck').hidden = store.settings.mode === 'together';
+  if (!cur.busy) $('bListen').innerHTML = listenLabel();
+  scrollChunkIntoView();
+  ensurePlayer(); // load ahead, so the first tap can start playback directly
+}
+
+const ICON_PLAY = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z"/></svg> ';
+const ICON_STOP = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg> ';
+const listenLabel = () => ICON_PLAY + (store.settings.mode === 'together' ? 'קוראים יחד' : 'שמע');
+
+function scrollChunkIntoView() {
+  const c = chunksFor(currentSection(), store.settings.size).list[cur.chunkIndex];
+  scrollBoxTo($('txt').querySelector(`.w[data-i="${c.w0}"]`), true);
+}
+
+// Scrolls only the text box, never the page.
+function scrollBoxTo(node, toTop = false) {
+  if (!node) return;
+  const box = $('scrollBox');
+  const b = box.getBoundingClientRect(), n = node.getBoundingClientRect();
+  const margin = n.height * 0.6;
+  if (toTop || n.top < b.top + margin || n.bottom > b.bottom - margin) {
+    box.scrollBy({ top: n.top - b.top - margin, behavior: scrollBehavior() });
+  }
+}
+
+// In "מבחן" (test) mode, listening is held back until a reading attempt was
+// made for this chunk — otherwise it isn't much of a test. All other modes
+// leave listening free at any time.
+function updateListenAvailability(andSetStatus) {
+  const testGate = store.settings.mode === 'test' && !cur.attemptedKeys.has(chunkKey());
+  $('bListen').disabled = testGate;
+  $('bListen').title = testGate ? 'במצב מבחן: קודם מנסים לקרוא לבד, ואז אפשר לשמוע.' : '';
+  if (andSetStatus) {
+    setStatus(testGate
+      ? 'במצב מבחן: נסה לקרוא קודם בעצמך עם „עכשיו אני”, ורק אחר כך אפשר לשמוע.'
+      : store.settings.mode === 'together'
+        ? 'לחץ „קוראים יחד” וקרא יחד עם הקורא, באותו הקצב.'
+        : 'לחץ „שמע” כדי לשמוע את הקורא, ואחר כך „עכשיו אני” כדי לחזור אחריו.', '');
+  }
+  return testGate;
+}
+
+function setPressed(selector, key, value) {
+  for (const b of document.querySelectorAll(selector)) {
+    b.setAttribute('aria-pressed', String(b.dataset[key] === String(value)));
+  }
+}
+
+function renderChunkInfo() {
+  const section = currentSection();
+  const { list } = chunksFor(section, store.settings.size);
+  const c = list[cur.chunkIndex];
+  const v0ref = hebRef(section.verses[c.v0].ref);
+  const v1ref = hebRef(section.verses[c.v1 - 1].ref);
+  const range = c.v1 - c.v0 > 1 ? `${v0ref}–${v1ref}` : v0ref;
+  $('chunkInfo').innerHTML = `קטע <b>${cur.chunkIndex + 1}</b> מתוך ${list.length} · <b>${escapeHtml(range)}</b>`;
+  $('bPrevChunk').disabled = cur.chunkIndex === 0;
+  $('bNextChunk').disabled = cur.chunkIndex === list.length - 1;
+}
+
+function renderText() {
+  const section = currentSection();
+  const nikud = !!store.settings.showNikud;
+  const flat = flatWords(section);
+  const { wordChunk } = chunksFor(section, store.settings.size);
+  const el = $('txt');
+  el.className = 'txt' + (nikud ? ' nikud' : '');
+  const parts = [];
+  let lastVerseIdx = -1;
+  for (let i = 0; i < flat.length; i++) {
+    const w = flat[i];
+    if (w.vi !== lastVerseIdx) {
+      if (lastVerseIdx !== -1) {
+        const ended = flat[i - 1].verseBrk;
+        if (ended === 'P') parts.push('<span class="brk-p"></span>');
+        else if (ended === 'S') parts.push('<span class="brk-s"></span>');
+      }
+      if (nikud) parts.push(`<span class="vref">${escapeHtml(hebRef(w.verseRef))}</span> `);
+      lastVerseIdx = w.vi;
+    }
+    const inChunk = wordChunk[i] === cur.chunkIndex;
+    const cls = ['w', inChunk ? 'active-chunk' : 'out'];
+    const label = nikud ? w.n : w.d;
+    parts.push(`<span class="${cls.join(' ')}" data-i="${i}">${escapeHtml(label)}</span>`);
+    const nextSameVerse = flat[i + 1] && flat[i + 1].vi === w.vi;
+    const joined = nextSameVerse && flat[i + 1].u === w.u;
+    // the maqaf is part of n; a Torah scroll has none, just a space between words
+    if (!(joined && nikud)) parts.push(' ');
+  }
+  el.innerHTML = parts.join('');
+  applyLastCheckHighlights();
+}
+
+function applyLastCheckHighlights() {
+  if (!cur.lastCheck) return;
+  const section = currentSection();
+  const { list } = chunksFor(section, store.settings.size);
+  if (cur.lastCheck.chunkKey !== chunkKey()) return;
+  cur.lastCheck.results.forEach((r, i) => {
+    const flatIdx = list[cur.chunkIndex].w0 + i;
+    const node = $('txt').querySelector(`.w[data-i="${flatIdx}"]`);
+    if (node) node.classList.add(r.status);
+  });
+}
+
+function wordSpans() { return $('txt').querySelectorAll('.w'); }
+
+function clearPlayheadHighlight() {
+  for (const el of wordSpans()) el.classList.remove('now');
+}
+
+// ---------- CSS-visible verse ref label (added once, lazily, keeps styles.css untouched-by-JS rule simple) ----------
+(function injectVrefStyleOnce() {
+  const style = document.createElement('style');
+  style.textContent = '.vref{color:var(--mute);font-size:.5em;vertical-align:.5em;font-family:var(--ui);margin-inline-end:.15em;user-select:none}';
+  document.head.appendChild(style);
+})();
+
+// ---------- word tapping ----------
+
+$('txt').addEventListener('click', (e) => {
+  const el = e.target.closest('.w');
+  if (!el) return;
+  const i = Number(el.dataset.i);
+  const section = currentSection();
+  const flat = flatWords(section);
+  const w = flat[i];
+  if (!w) return;
+  if (el.classList.contains('out')) {
+    goToChunk(chunkIndexAt(i));
+    return;
+  }
+  if (cur.attemptKind) return; // don't play over a reading in progress
+  playMaqafGroup(section, flat, w);
+});
+
+function playMaqafGroup(section, flat, w) {
+  if (!w.t) { toast('עדיין אין נתוני זמן למילה הזאת.'); return; }
+  const group = flat.filter((x) => x.vi === w.vi && x.u === w.u);
+  const t0 = Math.min(...group.map((x) => x.t[0]));
+  const t1 = Math.max(...group.map((x) => x.t[1]));
+  ensurePlayer().then((p) => {
+    if (!p) return;
+    p.stop();
+    return Promise.resolve().then(() => {
+    clearPlayheadHighlight();
+    for (const g of group) {
+      const node = $('txt').querySelector(`.w[data-i="${flatWords(section).indexOf(g)}"]`);
+      if (node) node.classList.add('now');
+    }
+    return p.playRange(t0, t1, { rate: store.settings.speed }).then((r) => {
+      if (r.status === 'stopped') return;
+      clearPlayheadHighlight();
+      if (r.message) setStatus(r.message, 'warn');
+    });
+    });
+  });
+}
+
+// ---------- player wiring ----------
+
+function ensurePlayer() {
+  if (player) return player.ready.then(() => player).catch(() => null);
+  if (!DATA || !DATA.video) return Promise.resolve(null);
+  $('playerWrap').hidden = false;
+  const mount = document.createElement('div'); // the API replaces this element
+  $('ytHolder').replaceChildren(mount);
+  player = createPlayer(mount, DATA.video);
+  return player.ready.then(() => player).catch(() => {
+    player = null; // let the next tap try again
+    setStatus('נגן YouTube לא נטען. כדאי לבדוק את החיבור לאינטרנט, ושהמכשיר לא חוסם את YouTube.', 'err');
+    return null;
+  });
+}
+
+function setStatus(text, type) {
+  const el = $('playerStatus');
+  el.textContent = text;
+  el.className = 'status' + (type ? ' ' + type : '');
+  el.hidden = !text;
+}
+
+function highlightByTime(section, c, time) {
+  const flat = flatWords(section);
+  let found = -1;
+  for (let i = c.w0; i < c.w1; i++) {
+    const t = flat[i].t;
+    if (t && time >= t[0] && time < t[1]) { found = i; break; }
+  }
+  const node = found >= 0 ? $('txt').querySelector(`.w[data-i="${found}"]`) : null;
+  if (node && node.classList.contains('now')) return;
+  clearPlayheadHighlight();
+  if (node) { node.classList.add('now'); scrollBoxTo(node); }
+}
+
+function scrollBehavior() {
+  return window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+}
+
+function playCurrentChunk() {
+  const section = currentSection();
+  const { list } = chunksFor(section, store.settings.size);
+  const c = list[cur.chunkIndex];
+  const flat = flatWords(section);
+  const w0t = flat[c.w0].t, w1t = flat[c.w1 - 1].t;
+  if (!w0t || !w1t) {
+    setStatus('עדיין אין נתוני זמן לקטע הזה — ייתכן שקובץ הנתונים עדיין בהכנה.', 'warn');
+    return Promise.resolve();
+  }
+  cur.busy = true;
+  setButtonsBusy(true);
+  $('bListen').innerHTML = ICON_STOP + 'עצור';
+  setStatus('משמיע…', '');
+  return ensurePlayer().then((p) => {
+    if (!p || !cur.busy) { cur.busy = false; setButtonsBusy(false); return; }
+    return p.playRange(w0t[0], w1t[1], {
+      rate: store.settings.speed,
+      onTime: (t, info) => {
+        if (info && info.stalled) setStatus(info.message, 'warn');
+        else {
+          setStatus('משמיע…', '');
+          highlightByTime(section, c, t);
+        }
+      },
+    }).then((result) => {
+      clearPlayheadHighlight();
+      cur.busy = false;
+      setButtonsBusy(false);
+      if (result.status === 'done') {
+        addPracticeSeconds(w1t[1] - w0t[0]);
+        if (store.settings.mode === 'together') {
+          countAttempt();
+          setStatus('יפה! איך היה לקרוא יחד?', '');
+          showRateRow();
+          return;
+        }
+        setStatus('עכשיו תורך: לחץ „עכשיו אני”.', '');
+        if (store.settings.mode === 'listen' && store.settings.autoStart) {
+          const key = chunkKey();
+          setTimeout(() => { if (view === 'practice' && key === chunkKey()) startCheck(); }, 400);
+        }
+      } else if (result.status === 'paused') {
+        setStatus(result.message, 'warn');
+      } else if (result.status === 'offline') {
+        setStatus(result.message || 'אין חיבור לאינטרנט כרגע.', 'err');
+      } else if (result.status === 'error') {
+        setStatus(result.message || 'שגיאה בנגן.', 'err');
+      }
+    });
+  });
+}
+
+// While the reader is playing, the listen button is the stop button.
+function setButtonsBusy(busy) {
+  updateListenAvailability(false);
+  if (busy) $('bListen').disabled = !cur.busy;
+  else $('bListen').innerHTML = listenLabel();
+  $('bCheck').disabled = busy;
+  $('bRecordMe').disabled = busy;
+}
+
+$('bListen').onclick = () => { if (cur.busy) stopActivity(); else playCurrentChunk(); };
+$('bPrevChunk').onclick = () => goToChunk(cur.chunkIndex - 1);
+$('bNextChunk').onclick = () => goToChunk(cur.chunkIndex + 1);
+$('bWeakest').onclick = () => goToChunk(weakestChunk(currentSection(), store.settings.size));
+
+$('bModeStam').onclick = () => { store.settings.showNikud = false; saveStore(); renderText(); $('bModeStam').setAttribute('aria-pressed', 'true'); $('bModeNikud').setAttribute('aria-pressed', 'false'); };
+$('bModeNikud').onclick = () => { store.settings.showNikud = true; saveStore(); renderText(); $('bModeStam').setAttribute('aria-pressed', 'false'); $('bModeNikud').setAttribute('aria-pressed', 'true'); };
+
+for (const b of document.querySelectorAll('#modesRow [data-mode]')) {
+  b.onclick = () => { store.settings.mode = b.dataset.mode; goToChunk(cur.chunkIndex); };
+}
+for (const b of document.querySelectorAll('#sizeRow [data-size]')) {
+  b.onclick = () => setSize(b.dataset.size);
+}
+for (const b of document.querySelectorAll('#speedRow [data-speed]')) {
+  b.onclick = () => { store.settings.speed = Number(b.dataset.speed); saveStore(); setPressed('#speedRow [data-speed]', 'speed', String(store.settings.speed)); };
+}
+
+// ---------- checking: speech recognition, with recording fallback ----------
+
+function getSpeechRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function startCheck() {
+  if (cur.busy) return;
+  if (store.settings.speechCheck && getSpeechRecognitionCtor()) {
+    startSpeechCheck();
+  } else {
+    startRecording('record-only-check');
+  }
+}
+
+$('bCheck').onclick = () => {
+  if (cur.attemptKind === 'speech') { stopSpeechCheck(); return; }
+  if (cur.attemptKind === 'record' && mediaRecorder) { stopRecording(); return; }
+  startCheck();
+};
+
+const CHECK_LABEL = $('bCheck').innerHTML;
+const SILENCE_MS = 5000;     // chanted words can be long, so be patient
+const LAST_WORDS_MS = 2500;  // how long to wait for the final words after stopping
+
+let speechDone = [];         // tokens from finished recognition sessions
+let speechLive = [];         // tokens from the current one (including interim)
+let speechStopping = false;
+let speechStartedAt = 0;
+let speechSilenceTimer = null;
+let speechMaxTimer = null;
+let speechEndTimer = null;
+
+const speechTokens = () => [...speechDone, ...speechLive];
+
+// Words of one session. Some phones repeat the whole sentence so far in
+// every result, so a result that extends the previous one replaces it.
+function sessionTokens(results) {
+  const parts = [];
+  for (const r of results) {
+    const t = r[0].transcript.trim().replace(/\s+/g, ' ');
+    if (!t) continue;
+    if (parts.length && t.startsWith(parts[parts.length - 1])) parts[parts.length - 1] = t;
+    else parts.push(t);
+  }
+  return parts.join(' ').split(' ').filter(Boolean);
+}
+
+function chunkSeconds() {
+  const c = chunksFor(currentSection(), store.settings.size).list[cur.chunkIndex];
+  const flat = flatWords(currentSection());
+  return flat[c.w1 - 1].t[1] - flat[c.w0].t[0];
+}
+
+function startSpeechCheck() {
+  const Ctor = getSpeechRecognitionCtor();
+  teardownResultUI();
+  cur.attemptKind = 'speech';
+  speechDone = []; speechLive = []; speechStopping = false;
+  speechStartedAt = Date.now();
+  setButtonsBusy(true);
+  $('bCheck').disabled = false;
+  $('bCheck').innerHTML = ICON_STOP + 'סיימתי';
+  setStatus('מקשיב… אפשר להתחיל לקרוא.', '');
+
+  const rec = recognition = new Ctor();
+  rec.lang = 'he-IL';
+  rec.continuous = true;
+  rec.interimResults = true;
+  rec.onresult = (e) => {
+    if (rec !== recognition) return;
+    speechLive = sessionTokens(e.results);
+    armSilenceTimer();
+  };
+  rec.onerror = (e) => {
+    if (rec !== recognition) return;
+    if (e.error === 'no-speech' || e.error === 'aborted') return; // onend restarts it
+    finishSpeechCheck(e.error);
+  };
+  rec.onend = () => {
+    if (rec !== recognition) return;
+    speechDone.push(...speechLive); speechLive = [];
+    if (speechStopping) { finishSpeechCheck(); return; }
+    // browsers end a session after a pause; keep going until he is done
+    setTimeout(() => {
+      if (rec !== recognition || speechStopping) return;
+      try { rec.start(); } catch { finishSpeechCheck(); }
+    }, 150);
+  };
+  clearTimeout(speechMaxTimer);
+  speechMaxTimer = setTimeout(stopSpeechCheck, (chunkSeconds() * 2.5 + 20) * 1000);
+  try { rec.start(); } catch { finishSpeechCheck('start-failed'); }
+}
+
+function armSilenceTimer() {
+  clearTimeout(speechSilenceTimer);
+  speechSilenceTimer = setTimeout(() => { if (speechTokens().length) stopSpeechCheck(); }, SILENCE_MS);
+}
+
+// Stop listening, then wait for the recogniser to hand over the last words.
+function stopSpeechCheck() {
+  if (!recognition || speechStopping) return;
+  speechStopping = true;
+  $('bCheck').disabled = true;
+  setStatus('בודק…', '');
+  speechEndTimer = setTimeout(() => finishSpeechCheck(), LAST_WORDS_MS);
+  try { recognition.stop(); } catch { finishSpeechCheck(); }
+}
+
+function resetSpeechUi() {
+  recognition = null;
+  for (const t of [speechSilenceTimer, speechMaxTimer, speechEndTimer]) clearTimeout(t);
+  if (cur.attemptKind === 'speech') cur.attemptKind = null;
+  $('bCheck').innerHTML = CHECK_LABEL;
+  setButtonsBusy(false);
+}
+
+function finishSpeechCheck(error) {
+  if (!recognition) return;
+  const tokens = speechTokens();
+  resetSpeechUi();
+  if (error === 'not-allowed') { setStatus('אין גישה למיקרופון. צריך לאשר אותה בדפדפן ולנסות שוב.', 'err'); return; }
+  if (error && !tokens.length) { // service missing or unreachable: he can still practise
+    setStatus('הבדיקה האוטומטית לא זמינה כרגע. אפשר ללחוץ „הקלט אותי” ולהעריך לבד.', 'warn');
+    return;
+  }
+  if (!tokens.length) { setStatus('לא נקלטו מילים. אפשר לנסות שוב, קרוב יותר לטלפון.', 'warn'); return; }
+  addPracticeSeconds(Math.min((Date.now() - speechStartedAt) / 1000, chunkSeconds() * 3));
+  applySpeechResult(tokens);
+}
+
+function countAttempt() {
+  store.stats.attempts = (store.stats.attempts || 0) + 1;
+  saveStore();
+}
+
+function applySpeechResult(tokens) {
+  const section = currentSection();
+  const { list } = chunksFor(section, store.settings.size);
+  const c = list[cur.chunkIndex];
+  const flat = flatWords(section);
+  const expected = flat.slice(c.w0, c.w1).map((w) => w.d);
+  const results = matchWords(expected, tokens, { tolerance: store.settings.tolerance });
+  const pct = scorePercent(results);
+  cur.lastCheck = { chunkKey: chunkKey(), results };
+  cur.attemptedKeys.add(chunkKey());
+  renderText();
+  showResult(pct, matchMessage(pct));
+  countAttempt();
+  scrollChunkIntoView();
+  updateVerseMastery(section, c, results);
+  showRateRow();
+  updateListenAvailability(false);
+  setStatus(`${pct}% · ${matchMessage(pct)}`, '');
+}
+
+function showResult(pct, msg) {
+  $('result').hidden = false;
+  $('resultPct').textContent = `${pct}%`;
+  $('resultMsg').textContent = msg;
+  $('meAudio').hidden = true;
+}
+
+function teardownResultUI() {
+  $('result').hidden = true;
+  $('rateRow').hidden = true;
+  if (cur.recordedBlobUrl) { URL.revokeObjectURL(cur.recordedBlobUrl); cur.recordedBlobUrl = null; }
+}
+
+function showRateRow() {
+  $('rateRow').hidden = false;
+}
+
+for (const b of document.querySelectorAll('#rateRow [data-rate]')) {
+  b.onclick = () => {
+    const map = { good: 1, mid: 0.65, low: 0.25 };
+    const section = currentSection();
+    const { list } = chunksFor(section, store.settings.size);
+    updateMastery(section, list[cur.chunkIndex], map[b.dataset.rate], 0.5);
+    $('rateRow').hidden = true;
+    toast('נשמר.');
+    maybeAdaptSize(b.dataset.rate);
+  };
+}
+
+// After a check, each verse is scored by its own words.
+function updateVerseMastery(section, chunk, results) {
+  for (let vi = chunk.v0; vi < chunk.v1; vi++) {
+    const [a, b] = section._verseRanges[vi];
+    const part = results.slice(a - chunk.w0, b - chunk.w0);
+    updateMastery(section, { v0: vi, v1: vi + 1 }, scorePercent(part) / 100, 0.5);
+  }
+}
+
+function updateMastery(section, chunk, score, weight) {
+  const p = sectionProgress(section.id);
+  for (let vi = chunk.v0; vi < chunk.v1; vi++) {
+    const ref = section.verses[vi].ref;
+    const prev = p.verses[ref]?.m ?? 0;
+    p.verses[ref] = { m: prev * (1 - weight) + score * weight, updated: Date.now() };
+  }
+  saveStore();
+}
+
+let adaptStreak = 0;
+function maybeAdaptSize(rate) {
+  if (!store.settings.adaptive || store.settings.size === 'all') return;
+  const idx = SIZE_VALUES.indexOf(store.settings.size);
+  if (rate === 'good') {
+    adaptStreak++;
+    if (adaptStreak >= 2 && idx < 3) {
+      adaptStreak = 0;
+      setSize(SIZE_VALUES[idx + 1]);
+      toast('הקטע מתארך — יופי של התקדמות!');
+    }
+  } else if (rate === 'low') {
+    adaptStreak = 0;
+    if (idx > 0) {
+      setSize(SIZE_VALUES[idx - 1]);
+    }
+  } else {
+    adaptStreak = 0;
+  }
+}
+
+// ---------- recording ("הקלט אותי" and the SR fallback) ----------
+
+const RECORD_LABEL = $('bRecordMe').innerHTML;
+
+$('bRecordMe').onclick = () => {
+  if (cur.attemptKind === 'record' && mediaRecorder) { stopRecording(); return; }
+  startRecording('record-me');
+};
+
+function startRecording(kind) {
+  if (cur.attemptKind || cur.busy) return; // never run alongside speech recognition
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    toast('הקלטה לא נתמכת בדפדפן הזה.');
+    return;
+  }
+  teardownResultUI();
+  const key = chunkKey();
+  navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+    if (view !== 'practice' || key !== chunkKey() || cur.attemptKind || cur.busy) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+    micStream = stream;
+    cur.attemptKind = 'record';
+    const chunks = [];
+    const startedAt = Date.now();
+    try {
+      mediaRecorder = new MediaRecorder(stream);
+    } catch {
+      toast('לא ניתן להקליט בדפדפן הזה.');
+      stream.getTracks().forEach((t) => t.stop());
+      cur.attemptKind = null;
+      return;
+    }
+    setButtonsBusy(true);
+    $('bRecordMe').disabled = false;
+    $('bRecordMe').innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="2"/></svg> סיימתי';
+    $('bCheck').disabled = true;
+    setStatus(kind === 'record-me' ? 'מקליט… לוחצים „סיימתי” כשסיימת.' : 'אין זיהוי דיבור זמין — מקליטים כדי להעריך בעצמך. לוחצים „סיימתי” כשסיימת.', '');
+    mediaRecorder.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    mediaRecorder.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      micStream = null;
+      mediaRecorder = null;
+      cur.attemptKind = null;
+      $('bRecordMe').innerHTML = RECORD_LABEL;
+      setButtonsBusy(false);
+      if (cur.discardRecording) { cur.discardRecording = false; return; }
+      countAttempt();
+      addPracticeSeconds(Math.min((Date.now() - startedAt) / 1000, chunkSeconds() * 3));
+      const blob = new Blob(chunks, { type: chunks[0]?.type || 'audio/webm' });
+      cur.recordedBlobUrl = URL.createObjectURL(blob);
+      $('meAudio').src = cur.recordedBlobUrl;
+      $('meAudio').hidden = false;
+      $('result').hidden = false;
+      $('resultPct').textContent = '';
+      $('resultMsg').textContent = 'אפשר להשוות בין ההקלטה שלך לקריאה של הקורא, ואז להעריך את עצמך.';
+      cur.attemptedKeys.add(chunkKey());
+      updateListenAvailability(false);
+      setStatus('', '');
+      showRateRow();
+    };
+    mediaRecorder.start();
+  }).catch(() => {
+    toast('לא ניתנה הרשאה למיקרופון.');
+  });
+}
+
+function stopRecording() {
+  try { mediaRecorder && mediaRecorder.state !== 'inactive' && mediaRecorder.stop(); } catch {}
+}
+
+// Stop whatever is running (playing, checking, recording) without a result.
+function stopActivity() {
+  if (player) player.stop();
+  cur.busy = false;
+  clearPlayheadHighlight();
+  if (recognition) {
+    const rec = recognition;
+    resetSpeechUi(); // clears `recognition`, so late events are ignored
+    try { rec.abort(); } catch {}
+  }
+  if (mediaRecorder && mediaRecorder.state !== 'inactive') {
+    cur.discardRecording = true;
+    try { mediaRecorder.stop(); } catch {}
+  }
+  setButtonsBusy(false);
+  setStatus('', '');
+}
+
+// ---------- progress view ----------
+
+function renderProgress() {
+  const totalSec = Object.values(store.days).reduce((a, d) => a + (d?.sec || 0), 0);
+  const minutes = Math.round(totalSec / 60);
+  const attempts = store.stats.attempts || 0;
+  let streak = 0;
+  for (let i = 0; ; i++) {
+    const d = new Date();
+    d.setDate(d.getDate() - i);
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    if ((store.days[k]?.sec || 0) > 0) streak++;
+    else if (i === 0) continue; // today may legitimately have no activity yet
+    else break;
+  }
+  $('stats').innerHTML = `
+    <div class="stat"><b>${minutes}</b><span>דקות תרגול</span></div>
+    <div class="stat"><b>${streak}</b><span>ימים ברצף</span></div>
+    <div class="stat"><b>${attempts}</b><span>ניסיונות</span></div>`;
+
+  const daysEl = $('days'), labelsEl = $('dayLabels');
+  daysEl.innerHTML = ''; labelsEl.innerHTML = '';
+  const vals = [];
+  const dow = ['א', 'ב', 'ג', 'ד', 'ה', 'ו', 'ש'];
+  for (let i = 13; i >= 0; i--) {
+    const d = new Date(); d.setDate(d.getDate() - i);
+    const k = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    vals.push({ min: (store.days[k]?.sec || 0) / 60, dow: dow[d.getDay()] });
+  }
+  const max = Math.max(5, ...vals.map((v) => v.min));
+  for (const v of vals) {
+    const bar = document.createElement('div');
+    if (v.min <= 0) bar.className = 'zero';
+    bar.style.height = `${Math.max(2, (v.min / max) * 88)}px`;
+    bar.title = `${Math.round(v.min)} דקות`;
+    daysEl.appendChild(bar);
+    const lab = document.createElement('span');
+    lab.textContent = v.dow;
+    labelsEl.appendChild(lab);
+  }
+
+  const wrap = $('sectionProgress');
+  wrap.innerHTML = '';
+  if (!DATA) { wrap.textContent = 'אין עדיין נתוני פרשה.'; return; }
+  for (const s of DATA.sections) {
+    const p = sectionProgress(s.id);
+    const box = document.createElement('div');
+    box.className = 'secprog';
+    const cellsHtml = s.verses.map((v) => {
+      const m = p.verses[v.ref]?.m;
+      const cls = m == null ? 'cell-0' : m >= 0.75 ? 'cell-3' : m >= 0.4 ? 'cell-2' : 'cell-1';
+      return `<i class="${cls}" title="${escapeHtml(hebRef(v.ref))}"></i>`;
+    }).join('');
+    box.innerHTML = `<div class="top"><b>${escapeHtml(SECTION_LABEL[s.id] || s.title)}</b><span>${Math.round(mastery(s.id) * 100)}%</span></div><div class="cells">${cellsHtml}</div>`;
+    wrap.appendChild(box);
+  }
+}
+
+// ---------- settings view ----------
+
+function renderSettings() {
+  $('sDate').value = store.settings.date;
+  const sel = $('sFocus');
+  sel.innerHTML = '';
+  if (DATA) {
+    for (const s of DATA.sections) {
+      const opt = document.createElement('option');
+      opt.value = s.id;
+      opt.textContent = SECTION_LABEL[s.id] || s.title;
+      if (s.id === store.settings.focus) opt.selected = true;
+      sel.appendChild(opt);
+    }
+  }
+  $('sTolerance').value = store.settings.tolerance;
+  $('sToleranceVal').textContent = store.settings.tolerance.toFixed(2);
+  $('sSpeechCheck').checked = store.settings.speechCheck;
+  $('sAutoStart').checked = store.settings.autoStart;
+  $('sAdaptive').checked = store.settings.adaptive;
+  $('sShowNikud').checked = store.settings.showNikud;
+}
+
+$('sDate').onchange = (e) => { store.settings.date = e.target.value || DEFAULT_SETTINGS.date; saveStore(); };
+$('sFocus').onchange = (e) => { store.settings.focus = e.target.value; saveStore(); };
+$('sTolerance').oninput = (e) => {
+  store.settings.tolerance = Number(e.target.value);
+  $('sToleranceVal').textContent = store.settings.tolerance.toFixed(2);
+  saveStore();
+};
+$('sSpeechCheck').onchange = (e) => { store.settings.speechCheck = e.target.checked; saveStore(); };
+$('sAutoStart').onchange = (e) => { store.settings.autoStart = e.target.checked; saveStore(); };
+$('sAdaptive').onchange = (e) => { store.settings.adaptive = e.target.checked; saveStore(); };
+$('sShowNikud').onchange = (e) => { store.settings.showNikud = e.target.checked; saveStore(); };
+
+let resetArmed = false;
+$('sReset').onclick = () => {
+  if (!resetArmed) {
+    resetArmed = true;
+    $('sReset').textContent = 'לחץ שוב לאישור האיפוס';
+    setTimeout(() => { resetArmed = false; $('sReset').textContent = 'איפוס ההתקדמות של העלייה שבמוקד'; }, 4000);
+    return;
+  }
+  resetArmed = false;
+  $('sReset').textContent = 'איפוס ההתקדמות של העלייה שבמוקד';
+  const id = store.settings.focus;
+  store.progress[id] = { verses: {} };
+  saveStore();
+  toast('ההתקדמות אופסה.');
+};
+
+// ---------- header / tabs ----------
+
+$('back').onclick = () => switchView('home');
+for (const b of document.querySelectorAll('#tabs [data-view]')) {
+  b.onclick = () => switchView(b.dataset.view);
+}
+
+// ---------- boot ----------
+
+function loadData() {
+  return fetch('data.json', { cache: 'no-store' })
+    .then((r) => { if (!r.ok) throw new Error('http ' + r.status); return r.json(); })
+    .then((json) => { DATA = json; })
+    .catch(() => { DATA = null; })
+    .finally(() => {
+      if (view === 'home') renderHome();
+      else if (view === 'settings') renderSettings();
+      else if (view === 'progress') renderProgress();
+    });
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden && view === 'practice') stopActivity();
+});
+
+document.querySelector('.checknote').textContent = WORDS_ONLY_NOTICE;
+
+switchView('home');
+loadData();
