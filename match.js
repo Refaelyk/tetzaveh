@@ -6,6 +6,7 @@
 //   normalizeWord(w)            -> string, letters only (no niqud/teamim/punctuation)
 //   wordSimilarity(a, b)        -> 0..1, 1 = identical sound-alike
 //   matchWords(expected, heard, {tolerance}) -> [{word, status}] aligned 1:1 with `expected`
+//   matchHypotheses(expected, [heard, ...], {tolerance}) -> same, using every guess of the recogniser
 //   scorePercent(results)       -> 0..100 integer
 //   matchMessage(percent)       -> short honest Hebrew message
 //   WORDS_ONLY_NOTICE           -> the honesty line about melody not being checked
@@ -32,6 +33,8 @@ SOUND_GROUPS.forEach((g, gi) => g.forEach(ch => soundGroupOf.set(ch, gi)));
 // vowels) where the Torah text is written defectively. Insertions/deletions
 // of these are cheap, not free (a real letter was still said or not said).
 const MATRES = new Set(['ו', 'י']);
+// Barely heard in speech, so recognisers drop and add them freely.
+const SILENT = new Set(['א', 'ה', 'ע']);
 
 const HOLY_NAME = 'יהוה';
 // Spoken substitutes for the Tetragrammaton that must count as correct.
@@ -91,7 +94,7 @@ function letterCost(a, b) {
 }
 
 function indelCost(ch) {
-  return MATRES.has(foldLetter(ch)) ? 0.25 : 1;
+  return MATRES.has(ch) ? 0.25 : SILENT.has(ch) ? 0.6 : 1;
 }
 
 // Weighted Levenshtein distance between two already-normalized strings.
@@ -165,21 +168,79 @@ function lengthsPlausible(lenA, lenB) {
 const lenNorm = w => normalizeWord(w).length || 1;
 const isNumberPair = (a, b, h) => !!digitsIn(h) && numberValue(foldWord(normalizeWord(a + b))) === digitsIn(h);
 
+// What the sensitivity slider means, at its two ends and in the middle.
+//   ok:     how alike a word must sound to count as read
+//   gap:    up to how many words in a row, between words read correctly, are
+//           taken as "the phone didn't catch it" (unsure) and not as a mistake
+//   unlike: a heard word less alike than this is a different word, never unsure
+const LEVELS = [
+  { at: 0.75, ok: 0.75, gap: 0, unlike: 1 },
+  { at: 1, ok: 0.55, gap: 1, unlike: 0.3 },
+  { at: 1.3, ok: 0.5, gap: 2, unlike: 0.15 },
+];
+function levelFor(tolerance) {
+  const t = Number(tolerance) > 0 ? Math.min(1.3, Math.max(0.75, Number(tolerance))) : 1;
+  const k = t <= 1 ? 0 : 1, a = LEVELS[k], b = LEVELS[k + 1];
+  const f = (t - a.at) / (b.at - a.at), mix = (key) => a[key] + (b[key] - a[key]) * f;
+  return { ok: mix('ok'), gap: Math.round(mix('gap')), unlike: mix('unlike') };
+}
+
+// "Not caught" is only believable inside a reading that mostly went well.
+const UNSURE_MIN_OK = 0.5;
+function softenGaps(results, level) {
+  const n = results.length;
+  if (!level.gap || results.filter((r) => r.status === 'ok').length < n * UNSURE_MIN_OK) return results;
+  for (let a = 0; a < n; a++) {
+    if (results[a].status === 'ok') continue;
+    let b = a;
+    while (b < n && results[b].status !== 'ok') b++;
+    // the last words of the passage may simply not have been read yet
+    if (b < n && b - a <= level.gap) {
+      for (let i = a; i < b; i++) {
+        if (results[i].status === 'missing' || results[i].sim >= level.unlike) results[i].status = 'unsure';
+      }
+    }
+    a = b;
+  }
+  return results;
+}
+
 /**
  * Align the expected verse text against what speech recognition heard, and
- * classify each expected word as ok / wrong / missing.
+ * classify each expected word as ok / wrong / missing / unsure (probably not
+ * caught by the recogniser: shown, but not counted as a mistake).
  *
  * @param {string[]} expected - bare Torah words, in order
  * @param {string[]} heard - tokens from the recognizer, in order
  * @param {{tolerance?: number}} opts - tolerance: lower = stricter, higher =
  *   more forgiving. Matches the practice-settings "checking tolerance" slider
  *   (0.75 strict .. 1.3 lenient), default 1.
- * @returns {{word:string, status:'ok'|'wrong'|'missing'}[]} one entry per
+ * @returns {{word:string, status:'ok'|'wrong'|'missing'|'unsure'}[]} one entry per
  *   expected word, same order and length as `expected`.
  */
 export function matchWords(expected, heard, opts = {}) {
-  const tolerance = Number(opts.tolerance) > 0 ? Number(opts.tolerance) : 1;
-  const okThreshold = Math.min(0.95, (opts.threshold ?? 0.6) / tolerance);
+  return matchHypotheses(expected, [heard || []], opts);
+}
+
+/**
+ * The recogniser offers several guesses and keeps rewriting them, often
+ * "correcting" a biblical word into a modern one. The first guess decides;
+ * a word it got wrong still counts as read if another guess had it.
+ */
+export function matchHypotheses(expected, hypotheses, opts = {}) {
+  const level = levelFor(opts.tolerance);
+  const results = alignWords(expected, hypotheses[0], level.ok);
+  // whole aliyot are long: keep the work bounded on a phone
+  const cells = (results.length || 1) * ((hypotheses[0] || []).length || 1);
+  const extra = level.gap ? hypotheses.slice(1).slice(-Math.min(24, Math.max(3, Math.floor(400000 / cells)))) : [];
+  for (const heard of extra) {
+    if (results.every((r) => r.status === 'ok')) break;
+    alignWords(expected, heard, level.ok).forEach((r, i) => { if (r.status === 'ok') results[i] = r; });
+  }
+  return softenGaps(results, level).map(({ word, status }) => ({ word, status }));
+}
+
+function alignWords(expected, heard, okThreshold) {
   expected = expected || [];
   heard = heard || [];
   const n = expected.length, m = heard.length;
@@ -234,7 +295,7 @@ export function matchWords(expected, heard, opts = {}) {
     if (dp[n][jj] < bestVal) { bestVal = dp[n][jj]; bestJ = jj; }
   }
   j = bestJ;
-  const statusAt = new Array(n).fill(null);
+  const statusAt = new Array(n).fill(null), simAt = new Array(n).fill(0);
   let i = n;
   while (i > 0 || j > 0) {
     const mv = move[i][j];
@@ -245,7 +306,7 @@ export function matchWords(expected, heard, opts = {}) {
       j -= 1;
     } else if (mv === 'match') {
       const sim = wordSimilarity(expected[i - 1], heard[j - 1]);
-      statusAt[i - 1] = sim >= okThreshold ? 'ok' : 'wrong';
+      statusAt[i - 1] = sim >= okThreshold ? 'ok' : 'wrong'; simAt[i - 1] = sim;
       i -= 1; j -= 1;
     } else if (mv === 'merge2to1') {
       const sim = wordSimilarity(expected[i - 2] + expected[i - 1], heard[j - 1]);
@@ -263,7 +324,7 @@ export function matchWords(expected, heard, opts = {}) {
     }
   }
 
-  return expected.map((word, idx) => ({ word, status: statusAt[idx] || 'missing' }));
+  return expected.map((word, idx) => ({ word, status: statusAt[idx] || 'missing', sim: simAt[idx] }));
 }
 
 // ---------- scoring / messages ----------
@@ -271,7 +332,8 @@ export function matchWords(expected, heard, opts = {}) {
 export function scorePercent(results) {
   if (!results || results.length === 0) return 0;
   const ok = results.filter(r => r.status === 'ok').length;
-  return Math.round((ok / results.length) * 100);
+  const counted = results.filter(r => r.status !== 'unsure').length;
+  return Math.round((ok / (counted || 1)) * 100);
 }
 
 export const WORDS_ONLY_NOTICE = 'הבדיקה הזאת בודקת את המילים בלבד, לא את הניגון.';

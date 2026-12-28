@@ -352,3 +352,13 @@ a { color: light-dark(#1b3a6b, #8db4f0); }
 #title:focus { outline: none; }
 /* above the practice buttons, not on top of them */
 .toast { bottom: calc(92px + env(safe-area-inset-bottom)); }
+
+/* words the phone probably didn't catch: shown, but not as a mistake */
+.txt .w.unsure { color: var(--mid); text-decoration: underline dotted 2px; text-underline-offset: 5px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 8px; font-size: 13px; }
+.legend .ok { color: var(--ok); }
+.legend .wrong { color: var(--bad); text-decoration: underline wavy 1px; text-underline-offset: 4px; }
+.legend .missing { color: var(--mute); text-decoration: underline dotted 2px; text-underline-offset: 4px; }
+.legend .unsure { color: var(--mid); text-decoration: underline dotted 2px; text-underline-offset: 4px; }
+#bUseFile { margin-top: 8px; }
+.filebox .hint { margin: 4px 0 8px; }

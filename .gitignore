@@ -2,3 +2,8 @@
 __pycache__/
 .DS_Store
 node_modules/
+# the reader's recording is not ours to publish
+recording/
+*.m4a
+*.mp4
+*.mp3

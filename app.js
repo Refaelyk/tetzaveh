@@ -1,8 +1,10 @@
 // app.js — פרשת תצווה: תרגול קריאה לבר מצווה.
-// Static, dependency-free. Talks to player.js (YouTube) and match.js (speech
+// Static, dependency-free. Talks to player.js (YouTube), recording.js (the
+// reader's recording from a file on this device) and match.js (speech
 // comparison) through their small exported interfaces.
 import { createPlayer } from './player.js';
-import { matchWords, scorePercent, matchMessage, WORDS_ONLY_NOTICE } from './match.js';
+import { createFilePlayer, loadRecording, removeRecording, saveRecording, toBlob } from './recording.js';
+import { matchHypotheses, scorePercent, matchMessage, WORDS_ONLY_NOTICE } from './match.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -28,7 +30,8 @@ const DEFAULT_SETTINGS = {
 let DATA = null;           // parsed data.json (or null until/if it loads)
 let store = loadStore();   // { settings, progress, days, stats }
 let view = 'home';
-let player = null;         // lazily created YouTube player wrapper
+let player = null;         // lazily created player (YouTube or the local file)
+let recordingUrl = null;   // the reader's recording from this device, if one was chosen
 let recognition = null;    // active SpeechRecognition instance, if any
 let mediaRecorder = null;  // active MediaRecorder, if any
 let micStream = null;
@@ -557,10 +560,28 @@ function playMaqafGroup(section, flat, w) {
 
 // ---------- player wiring ----------
 
-function ensurePlayer() {
+const recordingLoaded = loadRecording()
+  .then((blob) => { if (blob) recordingUrl = URL.createObjectURL(blob); })
+  .catch(() => {}); // no storage in this browser: YouTube is used
+
+function ensurePlayer() { return recordingLoaded.then(openPlayer); }
+
+function openPlayer() {
   if (player) return player.ready.then(() => player).catch(() => null);
   if (!DATA || !DATA.video) return Promise.resolve(null);
   $('playerWrap').hidden = false;
+  $('ytHolder').hidden = !!recordingUrl;
+  $('creditFile').hidden = !recordingUrl;
+  $('bUseFile').hidden = !!recordingUrl;
+  if (recordingUrl) {
+    $('ytHolder').replaceChildren();
+    player = createFilePlayer(recordingUrl);
+    return player.ready.then(() => player).catch(() => {
+      player = null;
+      setStatus('הקובץ ששמור במכשיר לא נפתח. אפשר לבחור אותו שוב בהגדרות.', 'err');
+      return null;
+    });
+  }
   const mount = document.createElement('div'); // the API replaces this element
   $('ytHolder').replaceChildren(mount);
   player = createPlayer(mount, DATA.video);
@@ -570,6 +591,51 @@ function ensurePlayer() {
     return null;
   });
 }
+
+// The word times fit one recording only, so another file is refused.
+const RECORDING_SECONDS = 1324.5;
+
+async function chooseRecording(file) {
+  if (!file) return;
+  toast('פותח את הקובץ…', 20000);
+  let blob, url;
+  try {
+    blob = await toBlob(file);
+    url = URL.createObjectURL(blob);
+    const probe = createFilePlayer(url);
+    await probe.ready;
+    if (Math.abs(probe.duration() - RECORDING_SECONDS) > 2) {
+      URL.revokeObjectURL(url);
+      toast('זאת לא ההקלטה המתאימה: האורך שלה שונה, והמילים לא יודגשו בזמן.', 6000);
+      return;
+    }
+  } catch {
+    if (url) URL.revokeObjectURL(url);
+    toast('הדפדפן לא הצליח לפתוח את הקובץ הזה כהקלטה.', 5000);
+    return;
+  }
+  await recordingLoaded;
+  useRecording(url);
+  try { await saveRecording(blob); toast('ההקלטה נשמרה במכשיר הזה.'); }
+  catch { toast('ההקלטה תנוגן עכשיו, אבל לא היה אפשר לשמור אותה במכשיר.', 6000); }
+}
+
+function useRecording(url) {
+  stopActivity();
+  player = null;
+  if (recordingUrl) URL.revokeObjectURL(recordingUrl);
+  recordingUrl = url;
+  if (view === 'settings') renderSettings();
+  if (view === 'practice') renderPractice();
+}
+
+for (const id of ['bUseFile', 'sChooseFile']) $(id).onclick = () => $('recFile').click();
+$('recFile').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; chooseRecording(f); };
+$('sRemoveFile').onclick = async () => {
+  try { await removeRecording(); } catch { toast('המחיקה לא הצליחה. אפשר לנסות שוב.'); return; }
+  useRecording(null);
+  toast('ההקלטה הוסרה מהמכשיר. מעכשיו מנגנים מ-YouTube.');
+};
 
 function setStatus(text, type) {
   const el = $('playerStatus');
@@ -698,11 +764,13 @@ $('bCheck').onclick = () => {
 
 const CHECK_LABEL = $('bCheck').innerHTML;
 const SILENCE_MS = 5000;     // chanted words can be long, so be patient
+const GUESSES = 4;           // versions of each phrase to ask the recogniser for
 const LAST_WORDS_MS = 2500;  // how long to wait for the final words after stopping
 
 let speechDone = [];         // tokens from finished recognition sessions
 let speechLive = [];         // tokens from the current one (including interim)
 let speechStopping = false;
+let speechGuesses = [];      // every other version the recogniser offered along the way
 let speechStartedAt = 0;
 let speechSilenceTimer = null;
 let speechMaxTimer = null;
@@ -712,15 +780,23 @@ const speechTokens = () => [...speechDone, ...speechLive];
 
 // Words of one session. Some phones repeat the whole sentence so far in
 // every result, so a result that extends the previous one replaces it.
-function sessionTokens(results) {
+function sessionTokens(results, guess = 0) {
   const parts = [];
   for (const r of results) {
-    const t = r[0].transcript.trim().replace(/\s+/g, ' ');
+    const t = (r[guess] || r[0]).transcript.trim().replace(/\s+/g, ' ');
     if (!t) continue;
     if (parts.length && t.startsWith(parts[parts.length - 1])) parts[parts.length - 1] = t;
     else parts.push(t);
   }
   return parts.join(' ').split(' ').filter(Boolean);
+}
+
+// Keep a version for the check. One that only continues the previous adds to it.
+function keepGuess(tokens, guess) {
+  const text = tokens.join(' ');
+  const last = speechGuesses.findLastIndex((g) => g.guess === guess);
+  if (last >= 0 && text.startsWith(speechGuesses[last].text)) speechGuesses[last].text = text;
+  else if (text) speechGuesses.push({ guess, text });
 }
 
 function chunkSeconds() {
@@ -733,7 +809,7 @@ function startSpeechCheck() {
   const Ctor = getSpeechRecognitionCtor();
   teardownResultUI();
   cur.attemptKind = 'speech';
-  speechDone = []; speechLive = []; speechStopping = false;
+  speechDone = []; speechLive = []; speechGuesses = []; speechStopping = false;
   speechStartedAt = Date.now();
   setButtonsBusy(true);
   $('bCheck').disabled = false;
@@ -744,9 +820,11 @@ function startSpeechCheck() {
   rec.lang = 'he-IL';
   rec.continuous = true;
   rec.interimResults = true;
+  rec.maxAlternatives = GUESSES;
   rec.onresult = (e) => {
     if (rec !== recognition) return;
     speechLive = sessionTokens(e.results);
+    for (let g = 0; g < GUESSES; g++) keepGuess([...speechDone, ...sessionTokens(e.results, g)], g);
     armSilenceTimer();
   };
   rec.onerror = (e) => {
@@ -817,18 +895,22 @@ function applySpeechResult(tokens) {
   const c = list[cur.chunkIndex];
   const flat = flatWords(section);
   const expected = flat.slice(c.w0, c.w1).map((w) => w.d);
-  const results = matchWords(expected, tokens, { tolerance: store.settings.tolerance });
+  const guesses = speechGuesses.map((g) => g.text.split(' '));
+  const results = matchHypotheses(expected, [tokens, ...guesses], { tolerance: store.settings.tolerance });
   const pct = scorePercent(results);
+  const unsure = results.filter((r) => r.status === 'unsure').length;
   cur.lastCheck = { chunkKey: chunkKey(), results };
   cur.attemptedKeys.add(chunkKey());
   renderText();
-  showResult(pct, matchMessage(pct));
+  const praise = unsure && pct === 100 ? 'כל המילים שנקלטו נקראו נכון.' : matchMessage(pct);
+  showResult(pct, praise + (unsure ? ` ${unsure === 1 ? 'מילה אחת לא נקלטה' : `${unsure} מילים לא נקלטו`} בבירור, וזה לא נחשב טעות.` : ''));
+  $('legend').hidden = false;
   countAttempt();
   scrollChunkIntoView();
   updateVerseMastery(section, c, results);
   showRateRow();
   updateListenAvailability(false);
-  setStatus(`${pct}% · ${matchMessage(pct)}`, '');
+  setStatus(`${pct}% · ${praise}`, '');
 }
 
 function showResult(pct, msg) {
@@ -841,6 +923,7 @@ function showResult(pct, msg) {
 function teardownResultUI() {
   $('result').hidden = true;
   $('rateRow').hidden = true;
+  $('legend').hidden = true;
   if (cur.recordedBlobUrl) { URL.revokeObjectURL(cur.recordedBlobUrl); cur.recordedBlobUrl = null; }
 }
 
@@ -1057,6 +1140,15 @@ function toleranceWord() {
   return t > 1.05 ? '(סלחני)' : t < 0.95 ? '(מחמיר)' : '(רגיל)';
 }
 
+function showTolerance() {
+  const t = store.settings.tolerance;
+  $('sToleranceVal').textContent = toleranceWord();
+  $('sToleranceHelp').textContent = t > 1.05
+    ? 'מספיק שהמילה נשמעת דומה. עד שתי מילים ברצף שהטלפון לא קלט לא נחשבות טעות.'
+    : t < 0.95 ? 'כל מילה צריכה להישמע כמעט בדיוק, וכל מילה שלא נקלטה נחשבת חסרה.'
+      : 'סטיות קטנות מתקבלות. מילה בודדת שהטלפון לא קלט לא נחשבת טעות.';
+}
+
 function renderSettings() {
   $('sDate').value = store.settings.date;
   const sel = $('sFocus');
@@ -1071,7 +1163,10 @@ function renderSettings() {
     }
   }
   $('sTolerance').value = store.settings.tolerance;
-  $('sToleranceVal').textContent = toleranceWord();
+  showTolerance();
+  $('sFileState').textContent = recordingUrl ? 'מנגן מהקובץ ששמור במכשיר הזה.' : 'כרגע מנגן מ-YouTube.';
+  $('sChooseFile').textContent = recordingUrl ? 'החלפת הקובץ' : 'בחירת קובץ';
+  $('sRemoveFile').hidden = !recordingUrl;
   $('sSpeechCheck').checked = store.settings.speechCheck;
   $('sAutoStart').checked = store.settings.autoStart;
   $('sAdaptive').checked = store.settings.adaptive;
@@ -1082,7 +1177,7 @@ $('sDate').onchange = (e) => { store.settings.date = e.target.value || DEFAULT_S
 $('sFocus').onchange = (e) => { store.settings.focus = e.target.value; saveStore(); };
 $('sTolerance').oninput = (e) => {
   store.settings.tolerance = Number(e.target.value);
-  $('sToleranceVal').textContent = toleranceWord();
+  showTolerance();
   saveStore();
 };
 $('sSpeechCheck').onchange = (e) => { store.settings.speechCheck = e.target.checked; saveStore(); };
@@ -1135,3 +1230,4 @@ document.querySelector('.checknote').textContent = WORDS_ONLY_NOTICE;
 
 switchView('home');
 loadData();
+recordingLoaded.then(() => { if (view === 'settings') renderSettings(); });
