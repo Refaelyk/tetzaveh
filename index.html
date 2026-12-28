@@ -88,6 +88,13 @@
 
     <p class="checknote">הבדיקה האוטומטית בודקת מילים בלבד — לא את הניגון.</p>
 
+    <div class="wordpanel" id="wordPanel" hidden>
+      <b id="wordName" lang="he"></b>
+      <button type="button" class="chip" id="bWordReader">הקורא</button>
+      <button type="button" class="chip" id="bWordMe">אני</button>
+      <button type="button" class="chip" id="bWordOk" hidden>קראתי נכון</button>
+    </div>
+
     <div class="result" id="result" hidden>
       <p class="resultline"><b id="resultPct"></b> <span id="resultMsg"></span></p>
       <p class="legend" id="legend" hidden><span class="ok">נקרא נכון</span> <span class="wrong">נשמע אחרת</span> <span class="missing">לא נקרא</span> <span class="unsure">לא נקלט בבירור</span></p>
@@ -159,15 +166,17 @@
         <button type="button" class="chip" id="sChooseFile">בחירת קובץ</button>
         <button type="button" class="chip" id="sRemoveFile" hidden>הסרת הקובץ</button>
       </div>
-      <label class="sw"><input type="checkbox" id="sSpeechCheck"> בדיקה אוטומטית של מילים (באמצעות זיהוי דיבור של הדפדפן)</label>
+      <label class="sw"><input type="checkbox" id="sSpeechCheck"> בדיקה אוטומטית של הקריאה</label>
       <label class="sw"><input type="checkbox" id="sAutoStart"> אחרי השמיעה, המיקרופון נפתח לבד לבדיקה</label>
       <label class="sw"><input type="checkbox" id="sAdaptive"> אורך הקטע מתאים את עצמו להצלחה (עד 4 פסוקים)</label>
       <label class="sw"><input type="checkbox" id="sShowNikud"> להציג כברירת מחדל עם ניקוד וטעמים</label>
+      <button type="button" class="chip" id="sCopyLog">העתקת נתוני הבדיקות האחרונות (מספרים בלבד, בלי קול)</button>
       <button type="button" class="chip" id="sReset">איפוס ההתקדמות של העלייה שבמוקד</button>
       <div class="privacy">
         <h3>פרטיות</h3>
         <p>ההתקדמות נשמרת רק במכשיר הזה. ההקלטות של הקול שלו לעולם לא נשלחות או נשמרות על ידי האתר — הן קיימות רק בזיכרון הדפדפן לצורך האזנה חוזרת, ונעלמות כשעוברים הלאה.</p>
-        <p>הבדיקה האוטומטית פועלת דרך שירות זיהוי הדיבור של הדפדפן (כגון Google או Apple), שעשוי לשלוח את ההקלטה לשרת שלו לצורך הזיהוי. אפשר לכבות את הבדיקה האוטומטית למעלה ולהעריך את עצמו בלבד.</p>
+        <p>כשקובץ ההקלטה שמור במכשיר, הבדיקה נעשית כולה בטלפון והקול לא נשלח לשום מקום.</p>
+        <p>בלי הקובץ, הבדיקה האוטומטית פועלת דרך שירות זיהוי הדיבור של הדפדפן (כגון Google או Apple), שעשוי לשלוח את ההקלטה לשרת שלו לצורך הזיהוי. אפשר לכבות את הבדיקה האוטומטית למעלה ולהעריך את עצמו בלבד.</p>
         <p>קובץ הקלטה שבוחרים בהגדרות נשמר רק בדפדפן שבמכשיר הזה, ולא נשלח לשום מקום. בלי קובץ, השמע מגיע מנגן YouTube הרגיל, בכפוף לתנאי השימוש ולמדיניות הפרטיות של YouTube.</p>
       </div>
     </div>

@@ -4,6 +4,8 @@
 // comparison) through their small exported interfaces.
 import { createPlayer } from './player.js';
 import { createFilePlayer, loadRecording, removeRecording, saveRecording, toBlob } from './recording.js';
+import { audioContext, decode, openReference } from './audio.js';
+import { RATE, judge } from './compare.js';
 import { matchHypotheses, scorePercent, matchMessage, WORDS_ONLY_NOTICE } from './match.js';
 
 const $ = (id) => document.getElementById(id);
@@ -32,6 +34,7 @@ let store = loadStore();   // { settings, progress, days, stats }
 let view = 'home';
 let player = null;         // lazily created player (YouTube or the local file)
 let recordingUrl = null;   // the reader's recording from this device, if one was chosen
+let reference = null;      // (t0, t1) -> its sound between two times, for the check
 let recognition = null;    // active SpeechRecognition instance, if any
 let mediaRecorder = null;  // active MediaRecorder, if any
 let micStream = null;
@@ -374,6 +377,8 @@ function renderPractice() {
   // Reading along with the reader can't be checked automatically (the
   // microphone hears both voices), so that mode ends in self-rating.
   $('bCheck').hidden = store.settings.mode === 'together';
+  document.querySelector('.checknote').textContent = canCheckSound()
+    ? 'הבדיקה משווה את הקול לקורא ויכולה לטעות. את הניגון היא לא בודקת.' : WORDS_ONLY_NOTICE;
   if (!cur.busy) $('bListen').innerHTML = listenLabel();
   scrollChunkIntoView();
   ensurePlayer(); // load ahead, so the first tap can start playback directly
@@ -476,7 +481,8 @@ function applyLastCheckHighlights() {
   cur.lastCheck.results.forEach((r, i) => {
     const flatIdx = list[cur.chunkIndex].w0 + i;
     const node = $('txt').querySelector(`.w[data-i="${flatIdx}"]`);
-    if (node) node.classList.add(r.status);
+    // the sound check only knows where something seems wrong, so only that is shown
+    if (node && !(cur.lastCheck.pcm && r.status === 'ok')) node.classList.add(cur.lastCheck.pcm && r.status === 'wrong' ? 'listen' : r.status);
   });
 }
 
@@ -531,15 +537,17 @@ $('txt').addEventListener('click', (e) => {
     return;
   }
   if (cur.attemptKind) return; // don't play over a reading in progress
+  if (soundOf(i)) { showWord(i); playMaqafGroup(section, flat, w).then((r) => { if (r === 'done') playMine(i); }); return; }
   playMaqafGroup(section, flat, w);
 });
 
 function playMaqafGroup(section, flat, w) {
-  if (!w.t) { toast('עדיין אין נתוני זמן למילה הזאת.'); return; }
+  if (!w.t) { toast('עדיין אין נתוני זמן למילה הזאת.'); return Promise.resolve(); }
   const group = flat.filter((x) => x.vi === w.vi && x.u === w.u);
   const t0 = Math.min(...group.map((x) => x.t[0]));
   const t1 = Math.max(...group.map((x) => x.t[1]));
-  ensurePlayer().then((p) => {
+  stopMine();
+  return ensurePlayer().then((p) => {
     if (!p) return;
     p.stop();
     return Promise.resolve().then(() => {
@@ -549,10 +557,11 @@ function playMaqafGroup(section, flat, w) {
       if (node) node.classList.add('now');
     }
     return p.playRange(t0, t1, { rate: store.settings.speed }).then((r) => {
-      if (r.status === 'stopped') return;
+      if (r.status === 'stopped') return r.status;
       clearPlayheadHighlight();
-      setStatus('', '');
+      if (!cur.lastCheck?.pcm) setStatus('', '');
       if (r.message) setStatus(r.message, 'warn');
+      return r.status;
     });
     });
   });
@@ -561,7 +570,7 @@ function playMaqafGroup(section, flat, w) {
 // ---------- player wiring ----------
 
 const recordingLoaded = loadRecording()
-  .then((blob) => { if (blob) recordingUrl = URL.createObjectURL(blob); })
+  .then((blob) => { if (blob) { recordingUrl = URL.createObjectURL(blob); reference = openReference(blob); } })
   .catch(() => {}); // no storage in this browser: YouTube is used
 
 function ensurePlayer() { return recordingLoaded.then(openPlayer); }
@@ -615,16 +624,17 @@ async function chooseRecording(file) {
     return;
   }
   await recordingLoaded;
-  useRecording(url);
+  useRecording(url, blob);
   try { await saveRecording(blob); toast('ההקלטה נשמרה במכשיר הזה.'); }
   catch { toast('ההקלטה תנוגן עכשיו, אבל לא היה אפשר לשמור אותה במכשיר.', 6000); }
 }
 
-function useRecording(url) {
+function useRecording(url, blob) {
   stopActivity();
   player = null;
   if (recordingUrl) URL.revokeObjectURL(recordingUrl);
   recordingUrl = url;
+  reference = blob ? openReference(blob) : null;
   if (view === 'settings') renderSettings();
   if (view === 'practice') renderPractice();
 }
@@ -723,7 +733,7 @@ function setButtonsBusy(busy) {
   $('bRecordMe').disabled = busy;
 }
 
-$('bListen').onclick = () => { if (cur.busy) stopActivity(); else playCurrentChunk(); };
+$('bListen').onclick = () => { audioContext(); if (cur.busy) stopActivity(); else playCurrentChunk(); };
 $('bPrevChunk').onclick = () => goToChunk(cur.chunkIndex - 1);
 $('bNextChunk').onclick = () => goToChunk(cur.chunkIndex + 1);
 $('bWeakest').onclick = () => goToChunk(weakestChunk(currentSection(), store.settings.size));
@@ -749,7 +759,9 @@ function getSpeechRecognitionCtor() {
 
 function startCheck() {
   if (cur.busy) return;
-  if (store.settings.speechCheck && getSpeechRecognitionCtor()) {
+  if (store.settings.speechCheck && canCheckSound()) {
+    startSoundCheck();
+  } else if (store.settings.speechCheck && getSpeechRecognitionCtor()) {
     startSpeechCheck();
   } else {
     startRecording('record-only-check');
@@ -757,6 +769,8 @@ function startCheck() {
 }
 
 $('bCheck').onclick = () => {
+  audioContext();
+  if (cur.attemptKind === 'sound') { stopSoundCheck(); return; }
   if (cur.attemptKind === 'speech') { stopSpeechCheck(); return; }
   if (cur.attemptKind === 'record' && mediaRecorder) { stopRecording(); return; }
   startCheck();
@@ -884,6 +898,216 @@ function finishSpeechCheck(error) {
   applySpeechResult(tokens);
 }
 
+// ---------- checking by sound, against the reader's own recording ----------
+// Used when the recording is on this device. His voice is lined up with the
+// reader's (compare.js) and never leaves the phone.
+
+const QUIET_MS = 4000;       // stop by itself after this much silence
+const canCheckSound = () => !!(reference && window.Worker && window.MediaRecorder && navigator.mediaDevices?.getUserMedia);
+let sound = null;            // the check in progress: {stream, recorder, timer}
+let mine = null;             // his voice, while one word of it is played back
+let worker = null, workerJobs = 0;
+
+function compareInWorker(ref, me, words) {
+  worker ||= new Worker('check-worker.js', { type: 'module' });
+  const id = ++workerJobs;
+  return new Promise((resolve, reject) => {
+    const done = (fn, x) => { worker.removeEventListener('message', onMessage); worker.removeEventListener('error', onError); fn(x); };
+    const onMessage = (e) => { if (e.data.id === id) done(resolve, e.data.result); };
+    const onError = () => { const w = worker; done(reject, new Error('worker')); w.terminate(); worker = null; };
+    worker.addEventListener('message', onMessage);
+    worker.addEventListener('error', onError);
+    worker.postMessage({ id, ref, me, words });
+  });
+}
+
+async function startSoundCheck() {
+  teardownResultUI();
+  if (cur.lastCheck) { cur.lastCheck = null; renderText(); }
+  const key = chunkKey(), ctx = audioContext(), job = sound = {};
+  cur.attemptKind = 'sound';
+  setButtonsBusy(true);
+  let stream;
+  try {
+    // phones' own clean-up is made for phone calls and eats parts of a chant
+    stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: true } });
+  } catch (e) {
+    if (sound !== job) return;
+    endSound();
+    setStatus(e.name === 'NotFoundError' ? 'לא נמצא מיקרופון במכשיר.' : 'אין גישה למיקרופון. צריך לאשר אותה בדפדפן ולנסות שוב.', 'err');
+    return;
+  }
+  if (sound !== job) { stream.getTracks().forEach((t) => t.stop()); return; }
+  job.stream = stream;
+  const parts = [], startedAt = Date.now(), limit = (chunkSeconds() * 2.5 + 15) * 1000;
+  try {
+    job.recorder = new MediaRecorder(stream);
+  } catch {
+    endSound();
+    setStatus('הדפדפן הזה לא מצליח להקליט.', 'err');
+    return;
+  }
+  job.recorder.ondataavailable = (e) => { if (e.data.size) parts.push(e.data); };
+  job.recorder.onstop = () => { if (sound === job) finishSoundCheck(job, key, new Blob(parts, { type: job.recorder.mimeType }), startedAt); };
+  job.recorder.start();
+  $('bCheck').disabled = false;
+  $('bCheck').innerHTML = ICON_STOP + 'סיימתי';
+  setStatus('מקשיב… קרא את הקטע, ובסוף לחץ „סיימתי”.', '');
+
+  const meter = ctx.createAnalyser(), buf = new Float32Array(1024);
+  meter.fftSize = 1024;
+  job.source = ctx.createMediaStreamSource(stream);
+  job.source.connect(meter);
+  let floor = 1, peak = 0, lastLoud = 0;
+  const watch = () => {
+    if (sound !== job) return;
+    meter.getFloatTimeDomainData(buf);
+    const level = Math.sqrt(buf.reduce((s, v) => s + v * v, 0) / buf.length), now = Date.now();
+    if (level > 0) floor = Math.min(floor * 1.002, level);
+    peak = Math.max(peak * 0.999, level);
+    if (level > 0.004 && level > floor * 3 && level > peak * 0.08) lastLoud = now;
+    if ((lastLoud && now - lastLoud > QUIET_MS && now - startedAt > 3000) || now - startedAt > limit) { stopSoundCheck(); return; }
+    job.timer = setTimeout(watch, 60);
+  };
+  watch();
+}
+
+function stopSoundCheck() {
+  if (!sound?.recorder || sound.recorder.state === 'inactive') return;
+  clearTimeout(sound.timer);
+  $('bCheck').disabled = true;
+  setStatus('בודק…', '');
+  sound.recorder.stop();
+}
+
+function releaseMic(job) {
+  clearTimeout(job?.timer);
+  job?.source?.disconnect();
+  job?.stream?.getTracks().forEach((t) => t.stop());
+}
+
+function endSound() {
+  releaseMic(sound);
+  sound = null;
+  if (cur.attemptKind === 'sound') cur.attemptKind = null;
+  $('bCheck').innerHTML = CHECK_LABEL;
+  setButtonsBusy(false);
+}
+
+async function finishSoundCheck(job, key, blob, startedAt) {
+  releaseMic(job);
+  const section = currentSection(), flat = flatWords(section);
+  const c = chunksFor(section, store.settings.size).list[cur.chunkIndex];
+  const from = Math.max(0, flat[c.w0].t[0] - 0.1), to = flat[c.w1 - 1].t[1] + 0.1;
+  const words = flat.slice(c.w0, c.w1).map((w) => ({ t0: w.t[0] - from, t1: w.t[1] - from }));
+  let pcm, analysis;
+  try {
+    pcm = await decode(await blob.arrayBuffer());
+    analysis = await compareInWorker(await reference(from, to), pcm, words);
+  } catch { analysis = { error: 'failed' }; }
+  if (sound !== job) return; // he moved on meanwhile
+  endSound();
+  if (view !== 'practice' || key !== chunkKey()) return;
+  if (analysis.error) {
+    setStatus(analysis.error === 'silence' ? 'לא שמעתי קריאה. אפשר לנסות שוב, קרוב יותר לטלפון.' : 'משהו השתבש בבדיקה. אפשר לנסות שוב.', 'warn');
+    return;
+  }
+  addPracticeSeconds(Math.min((Date.now() - startedAt) / 1000, chunkSeconds() * 3));
+  const verdict = judge(analysis, store.settings.tolerance);
+  logCheck(section, c, analysis, verdict);
+  const results = verdict.words.map((status) => ({ status: verdict.match ? status : 'ok' }));
+  cur.lastCheck = { chunkKey: key, results, pcm, times: analysis.words.map((w) => (w.unread ? null : w.t)) };
+  cur.attemptedKeys.add(key);
+  countAttempt();
+  renderText();
+  scrollChunkIntoView();
+  if (verdict.match) updateVerseMastery(section, c, results);
+  showSoundResult(verdict.match);
+  cur.recordedBlobUrl = URL.createObjectURL(blob);
+  $('meAudio').src = cur.recordedBlobUrl;
+  $('meAudio').hidden = false;
+  showRateRow();
+  updateListenAvailability(false);
+}
+
+function showSoundResult(match) {
+  const count = (s) => cur.lastCheck.results.filter((r) => r.status === s).length;
+  const odd = count('wrong'), gone = count('missing');
+  const say = (n, one, many) => (n === 1 ? one : `${n} ${many}`);
+  const msg = !match
+    ? 'הקריאה נשמעת שונה מדי מהקורא, אז לא סימנתי מילים. אם זה הקטע הנכון, אפשר להשוות בהאזנה.'
+    : !odd && !gone ? 'יופי! לא מצאתי טעות ברורה.'
+      : [odd && say(odd, 'מילה אחת שכדאי להקשיב לה שוב', 'מילים שכדאי להקשיב להן שוב'), gone && say(gone, 'מילה אחת שלא שמעתי', 'מילים שלא שמעתי')].filter(Boolean).join(', ') + '.';
+  $('result').hidden = false;
+  $('resultPct').textContent = '';
+  $('resultMsg').textContent = msg + ' לחיצה על מילה משמיעה את הקורא ואחריו אותך.';
+  $('legend').hidden = true;
+  setStatus(msg, match ? '' : 'warn');
+}
+
+// ---------- one word: the reader, then him ----------
+
+function soundOf(i) {
+  const c = currentSection() && chunksFor(currentSection(), store.settings.size).list[cur.chunkIndex];
+  const k = cur.lastCheck?.pcm && cur.lastCheck.chunkKey === chunkKey() ? i - c.w0 : -1;
+  return k >= 0 && k < cur.lastCheck.results.length ? { k, t: cur.lastCheck.times[k], status: cur.lastCheck.results[k].status } : null;
+}
+
+function stopMine() { try { mine?.stop(); } catch {} mine = null; }
+
+function playMine(i) {
+  const at = soundOf(i);
+  if (!at) return;
+  if (!at.t || at.t[1] - at.t[0] < 0.05) { toast('לא שמעתי אותך קורא את המילה הזאת.'); return; }
+  stopMine();
+  if (player) player.stop();
+  const ctx = audioContext(), pcm = cur.lastCheck.pcm;
+  const part = pcm.slice(Math.max(0, Math.round((at.t[0] - 0.1) * RATE)), Math.round((at.t[1] + 0.1) * RATE));
+  const buffer = ctx.createBuffer(1, part.length, RATE);
+  buffer.getChannelData(0).set(part);
+  mine = ctx.createBufferSource();
+  mine.buffer = buffer; mine.connect(ctx.destination); mine.start();
+}
+
+function showWord(i) {
+  const at = soundOf(i), flat = flatWords(currentSection());
+  $('wordPanel').hidden = false;
+  $('wordName').textContent = flat[i].n;
+  $('bWordReader').onclick = () => playMaqafGroup(currentSection(), flat, flat[i]);
+  $('bWordMe').onclick = () => playMine(i);
+  $('bWordOk').hidden = at.status === 'ok';
+  $('bWordOk').onclick = () => {
+    // his ear (or a parent's) decides, not the computer
+    cur.lastCheck.results[at.k].status = 'ok';
+    const range = currentSection()._verseRanges[flat[i].vi], p = sectionProgress(cur.sectionId).verses[flat[i].verseRef];
+    if (p) { p.m = Math.min(1, p.m + 0.5 / (range[1] - range[0])); saveStore(); }
+    renderText();
+    showSoundResult(true);
+    $('bWordOk').hidden = true;
+  };
+}
+
+// Numbers only, no sound: lets a parent report how the check behaves.
+const LOG_KEY = 'tetzaveh.checks';
+function logCheck(section, c, a, verdict) {
+  try {
+    const log = JSON.parse(localStorage.getItem(LOG_KEY) || '[]');
+    const r2 = (x) => (x == null ? null : Math.round(x * 100) / 100);
+    log.push({
+      from: section.verses[c.v0].ref, to: section.verses[c.v1 - 1].ref, sens: store.settings.tolerance,
+      warp: a.warp, rate: r2(a.rate), read: r2(a.read), usual: r2(verdict.usual), match: verdict.match,
+      words: a.words.map((w, i) => [r2(w.score), r2(w.stretch), verdict.words[i][0]]),
+    });
+    localStorage.setItem(LOG_KEY, JSON.stringify(log.slice(-15)));
+  } catch { /* only a diagnostic */ }
+}
+$('sCopyLog').onclick = async () => {
+  const log = localStorage.getItem(LOG_KEY);
+  if (!log) { toast('עוד אין בדיקות להעתיק.'); return; }
+  try { await navigator.clipboard.writeText(log); toast('הועתק. אפשר להדביק בהודעה.'); }
+  catch { toast('הדפדפן לא אפשר להעתיק.'); }
+};
+
 function countAttempt() {
   store.stats.attempts = (store.stats.attempts || 0) + 1;
   saveStore();
@@ -921,6 +1145,8 @@ function showResult(pct, msg) {
 }
 
 function teardownResultUI() {
+  stopMine();
+  $('wordPanel').hidden = true;
   $('result').hidden = true;
   $('rateRow').hidden = true;
   $('legend').hidden = true;
@@ -1058,6 +1284,8 @@ function stopRecording() {
 // Stop whatever is running (playing, checking, recording) without a result.
 function stopActivity() {
   if (player) player.stop();
+  stopMine();
+  if (sound) { const job = sound; endSound(); try { job.recorder?.stop(); } catch {} } // no longer current, so its result is dropped
   cur.busy = false;
   clearPlayheadHighlight();
   if (recognition) {
@@ -1143,7 +1371,11 @@ function toleranceWord() {
 function showTolerance() {
   const t = store.settings.tolerance;
   $('sToleranceVal').textContent = toleranceWord();
-  $('sToleranceHelp').textContent = t > 1.05
+  const bySound = canCheckSound();
+  $('sToleranceHelp').textContent = bySound
+    ? t > 1.05 ? 'מסמן רק מילה שכמעט בטוח שיש בה טעות. חלק מהטעויות לא יסומנו.'
+      : t < 0.95 ? 'מסמן כל מילה שנשמעת שונה מהקורא. יהיו גם סימונים מיותרים.' : 'מסמן מילה רק כשהיא נשמעת שונה בבירור מהקורא.'
+    : t > 1.05
     ? 'מספיק שהמילה נשמעת דומה. עד שתי מילים ברצף שהטלפון לא קלט לא נחשבות טעות.'
     : t < 0.95 ? 'כל מילה צריכה להישמע כמעט בדיוק, וכל מילה שלא נקלטה נחשבת חסרה.'
       : 'סטיות קטנות מתקבלות. מילה בודדת שהטלפון לא קלט לא נחשבת טעות.';
@@ -1164,7 +1396,9 @@ function renderSettings() {
   }
   $('sTolerance').value = store.settings.tolerance;
   showTolerance();
-  $('sFileState').textContent = recordingUrl ? 'מנגן מהקובץ ששמור במכשיר הזה.' : 'כרגע מנגן מ-YouTube.';
+  $('sFileState').textContent = recordingUrl
+    ? 'מנגן מהקובץ ששמור במכשיר הזה, והבדיקה משווה את הקול שלו לקורא.'
+    : 'כרגע מנגן מ-YouTube, והבדיקה נעשית בזיהוי דיבור, שפחות מתאים לקריאה בתורה. עם קובץ ההקלטה הבדיקה משווה ישירות לקורא.';
   $('sChooseFile').textContent = recordingUrl ? 'החלפת הקובץ' : 'בחירת קובץ';
   $('sRemoveFile').hidden = !recordingUrl;
   $('sSpeechCheck').checked = store.settings.speechCheck;
@@ -1230,4 +1464,7 @@ document.querySelector('.checknote').textContent = WORDS_ONLY_NOTICE;
 
 switchView('home');
 loadData();
-recordingLoaded.then(() => { if (view === 'settings') renderSettings(); });
+recordingLoaded.then(() => {
+  if (view === 'settings') renderSettings();
+  if (view === 'practice' && !cur.attemptKind && !cur.busy) renderPractice();
+});
